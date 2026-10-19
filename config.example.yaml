@@ -47,6 +47,13 @@ agent_ephemeral_from: 49152
 ready_timeout: 2s
 ready_max_wait: 1m
 
+# Container ports, read from the Docker Engine API. Left out, Docker is used
+# when its socket exists. A container labelled ts-autoserve.skip=true is never
+# published. See README for which ports count.
+# docker:
+#   enabled: true
+#   socket: /var/run/docker.sock   # default: DOCKER_HOST, then the usual places
+
 # KEY=value file read into the environment at startup (tokens you already keep).
 # env_file: ~/.secrets/env
 

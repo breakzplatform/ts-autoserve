@@ -751,3 +751,164 @@ func TestDryRunReportsOnlyAnsweringPorts(t *testing.T) {
 		t.Fatalf("probes %d, published %v; want both probed and nothing changed", probe.probes, pub.published)
 	}
 }
+
+// listSource reports a fixed list of listeners, under a name of its own.
+type listSource struct {
+	name string
+	mu   sync.Mutex
+	ls   []discover.Listener
+	err  error
+}
+
+func (s *listSource) Name() string { return s.name }
+
+func (s *listSource) Listeners(context.Context) ([]discover.Listener, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]discover.Listener(nil), s.ls...), s.err
+}
+
+func (s *listSource) set(ls []discover.Listener, err error) {
+	s.mu.Lock()
+	s.ls, s.err = ls, err
+	s.mu.Unlock()
+}
+
+func TestDockerNamesAPortTheHostAlsoReports(t *testing.T) {
+	ctx := context.Background()
+	docker := &listSource{name: "docker", ls: []discover.Listener{{Port: 3000, Proc: "web", Label: "web", Source: "docker"}}}
+	// Docker's proxy holds the same port on the host.
+	host := &listSource{name: "host", ls: []discover.Listener{{Port: 3000, Proc: "docker-proxy", Source: "host"}, {Port: 5173, PID: 0, Proc: "node", Source: "host"}}}
+	pub := newFakePub()
+	rec := &recorder{}
+	d := New(testConfig(t), []discover.Source{docker, host}, pub, []notify.Notifier{rec})
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pub.calls != 1 || len(pub.publishes) != 2 {
+		t.Fatalf("publishes %v in %d calls, want 3000 and 5173 once each", pub.publishes, pub.calls)
+	}
+	host.set(append(host.ls, discover.Listener{Port: 8080, Proc: "docker-proxy", Source: "host"}), nil)
+	docker.set(append(docker.ls, discover.Listener{Port: 8080, Proc: "api", Label: "api", Source: "docker"}), nil)
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	last := rec.events[len(rec.events)-1]
+	if last.Kind != "up" || last.Port != 8080 || last.Proc != "api" || last.Source != "docker" {
+		t.Fatalf("event = %+v, want api up on 8080 from docker", last)
+	}
+}
+
+func TestOptedOutContainerPortIsNotPublishedFromTheHost(t *testing.T) {
+	ctx := context.Background()
+	docker := &listSource{name: "docker", ls: []discover.Listener{{Port: 3000, Proc: "quiet", Source: "docker", Skip: true}}}
+	host := &listSource{name: "host", ls: []discover.Listener{{Port: 3000, Proc: "docker-proxy", Source: "host"}}}
+	pub := newFakePub()
+	d := New(testConfig(t), []discover.Source{docker, host}, pub, nil)
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(pub.publishes) != 0 {
+		t.Fatalf("published %v for a container labelled ts-autoserve.skip=true", pub.publishes)
+	}
+}
+
+func TestContainerLabelledSkipLaterIsWithdrawnAtStartup(t *testing.T) {
+	ctx := context.Background()
+	docker := &listSource{name: "docker", ls: []discover.Listener{{Port: 3000, Proc: "web", Source: "docker", Skip: true}}}
+	pub := newFakePub()
+	pub.published[3000] = true
+	d := New(testConfig(t), []discover.Source{docker}, pub, nil)
+	d.Store = &fakeStore{ports: []int{3000}}
+	if err := d.reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pub.published[3000] {
+		t.Fatal("kept a mapping for a container that now opts out")
+	}
+}
+
+func TestFailingSourceDoesNotStopTheOthers(t *testing.T) {
+	ctx := context.Background()
+	docker := &listSource{name: "docker", err: fmt.Errorf("permission denied")}
+	host := &listSource{name: "host", ls: []discover.Listener{{Port: 3000, Source: "host"}}}
+	pub := newFakePub()
+	d := New(testConfig(t), []discover.Source{docker, host}, pub, nil)
+	if err := d.Poll(ctx); err != nil {
+		t.Fatalf("Poll: %v, want the host's ports despite Docker failing", err)
+	}
+	if !pub.published[3000] {
+		t.Fatal("host port not published while Docker fails")
+	}
+}
+
+func TestContainerPortSurvivesOneFailedPollButNotAGracePeriod(t *testing.T) {
+	ctx := context.Background()
+	docker := &listSource{name: "docker", ls: []discover.Listener{{Port: 3000, Proc: "web", Source: "docker"}}}
+	host := &listSource{name: "host"}
+	pub := newFakePub()
+	d := New(testConfig(t), []discover.Source{docker, host}, pub, nil)
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	docker.set(nil, fmt.Errorf("docker restarting"))
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !pub.published[3000] {
+		t.Fatal("withdrawn after one failed poll; grace should cover it")
+	}
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pub.published[3000] {
+		t.Fatal("still published after Docker failed for the whole grace period")
+	}
+}
+
+// watchSource is a source that can wake the daemon, and says when it is asked.
+type watchSource struct {
+	listSource
+	changed chan struct{}
+	asked   chan struct{}
+}
+
+func (w *watchSource) Watch(context.Context) <-chan struct{} { return w.changed }
+
+func (w *watchSource) Listeners(ctx context.Context) ([]discover.Listener, error) {
+	ls, err := w.listSource.Listeners(ctx)
+	w.asked <- struct{}{}
+	return ls, err
+}
+
+func TestWatcherWakesThePollBeforeTheTick(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Interval = time.Hour
+	src := &watchSource{listSource: listSource{name: "docker"}, changed: make(chan struct{}, 1), asked: make(chan struct{}, 8)}
+	pub := newFakePub()
+	d := New(cfg, []discover.Source{src}, pub, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error)
+	go func() { done <- d.Run(ctx) }()
+
+	wait := func(what string) {
+		t.Helper()
+		select {
+		case <-src.asked:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+	wait("reclaim")
+	wait("the first poll")
+	src.set([]discover.Listener{{Port: 3000, Proc: "web", Source: "docker"}}, nil)
+	src.changed <- struct{}{}
+	wait("the poll a container event triggers")
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if len(pub.publishes) != 1 || pub.publishes[0] != 3000 {
+		t.Fatalf("publishes = %v, want 3000 published without waiting an hour", pub.publishes)
+	}
+}

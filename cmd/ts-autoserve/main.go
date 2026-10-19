@@ -118,7 +118,7 @@ func main() {
 	case "service":
 		err = serviceCommand(sub, fs, *cfgPath, *mode)
 	case "status":
-		err = statusCommand(*asJSON)
+		err = statusCommand(*cfgPath, *asJSON)
 	case "version":
 		fmt.Println("ts-autoserve", buildVersion())
 	case "help":
@@ -188,8 +188,12 @@ func serviceCommand(sub string, fs *flag.FlagSet, cfgPath, mode string) error {
 
 // statusCommand reports what tailscaled publishes. It never writes the serve
 // config.
-func statusCommand(asJSON bool) error {
+func statusCommand(cfgPath string, asJSON bool) error {
 	ctx := context.Background()
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return err
+	}
 	pub := tsserve.New()
 	node, err := pub.DNSName(ctx)
 	if err != nil {
@@ -210,12 +214,16 @@ func statusCommand(asJSON bool) error {
 	// The same discovery the daemon polls with names the process behind each
 	// port. Without it the report still stands, only with no processes in it.
 	listening := map[int]status.Process{}
-	ls, err := discover.Host{}.Listeners(ctx)
-	if err != nil {
-		slog.Warn("cannot list listening ports; processes are not shown", "err", err)
-	}
-	for _, l := range ls {
-		listening[l.Port] = status.Process{PID: l.PID, Name: l.Proc}
+	for _, src := range sources(ctx, cfg.Docker) {
+		ls, err := src.Listeners(ctx)
+		if err != nil {
+			slog.Warn("cannot list listening ports; their processes are not shown", "source", src.Name(), "err", err)
+		}
+		for _, l := range ls {
+			if _, dup := listening[l.Port]; !dup { // the daemon's precedence: first source wins
+				listening[l.Port] = status.Process{PID: l.PID, Name: l.Proc}
+			}
+		}
 	}
 	report := status.Build(node, published, managed, listening, status.Service{
 		Installed: st.Installed, Running: st.Running, Detail: st.Detail, File: st.Path,
@@ -286,6 +294,37 @@ func manageService(install bool, cfgPath, mode string) error {
 	return nil
 }
 
+// sources lists where listening services come from: Docker, when it is in
+// use, then the host. Docker goes first so that a port a container publishes
+// is named after the container, not after the proxy process Docker runs for
+// it on the host.
+func sources(ctx context.Context, cfg config.Docker) []discover.Source {
+	host := discover.Host{}
+	if cfg.Enabled != nil && !*cfg.Enabled {
+		return []discover.Source{host}
+	}
+	insist := cfg.Enabled != nil && *cfg.Enabled
+	socket := discover.DockerSocket(cfg.Socket)
+	if socket == "" {
+		if insist {
+			slog.Warn("docker.enabled is true but no Docker socket was found; set docker.socket")
+		}
+		return []discover.Source{host}
+	}
+	if _, err := os.Stat(socket); err != nil && !insist {
+		return []discover.Source{host} // DOCKER_HOST names a socket that is not there
+	}
+	docker := discover.NewDocker(socket)
+	// Kept even when Docker does not answer yet: it may start after us, and
+	// the source picks it up on the next poll.
+	if err := docker.Ping(ctx); err != nil {
+		slog.Warn("Docker does not answer; container ports wait until it does (docker.enabled: false turns this off)", "err", err)
+	} else {
+		slog.Debug("watching Docker containers", "socket", socket)
+	}
+	return []discover.Source{docker, host}
+}
+
 func run(cfgPath, mode string, once, dryRun bool) error {
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
@@ -321,7 +360,7 @@ func run(cfgPath, mode string, once, dryRun bool) error {
 		return fmt.Errorf("%w (is tailscaled running, and does this user have serve permission? see README)", err)
 	}
 
-	d := daemon.New(cfg, []discover.Source{discover.Host{}}, pub, notifiers)
+	d := daemon.New(cfg, sources(ctx, cfg.Docker), pub, notifiers)
 	d.Messages = messages
 	d.DryRun = dryRun
 	d.Store = state.New(state.DefaultPath())

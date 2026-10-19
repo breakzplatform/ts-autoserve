@@ -71,12 +71,23 @@ type Config struct {
 	// published anyway: it may speak something other than HTTP. 0 waits forever.
 	ReadyMaxWait *Duration `yaml:"ready_max_wait"`
 	EnvFile      string    `yaml:"env_file"` // KEY=value file read into the environment at startup
+	Docker       Docker    `yaml:"docker"`
 	Notify       Notify    `yaml:"notify"`
 
 	Dev     portset.Set    `yaml:"-"`
 	Exclude portset.Set    `yaml:"-"`
 	Range   portset.Set    `yaml:"-"`
 	Agent   *regexp.Regexp `yaml:"-"`
+}
+
+// Docker configures the container source.
+type Docker struct {
+	// Enabled left out means: use Docker if its socket is there. true insists,
+	// and warns when Docker cannot be reached; false never looks.
+	Enabled *bool `yaml:"enabled"`
+	// Socket is the Engine API's unix socket. Empty: DOCKER_HOST, then the
+	// usual places (see discover.DockerSocket).
+	Socket string `yaml:"socket"`
 }
 
 // Notify configures where "port is up" messages go.
@@ -262,6 +273,7 @@ func merge(base, file Config) Config {
 		base.ReadyMaxWait = file.ReadyMaxWait
 	}
 	base.EnvFile = file.EnvFile
+	base.Docker = file.Docker
 	base.Notify = file.Notify
 	return base
 }

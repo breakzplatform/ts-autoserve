@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Docker containers. When Docker's socket is there, the ports running
+  containers publish are read from the Docker Engine API and published like host
+  ports, under the container's name. Docker's event stream wakes the daemon when
+  a container starts or stops; without it, containers are listed on every poll.
+  Ports bound to all interfaces or to loopback count, a port range counts port
+  by port, and a host-network container is found through the host. A port
+  Docker's proxy also holds on the host is published once. The label
+  `ts-autoserve.skip=true` keeps a container off the tailnet. The `docker`
+  block in the config (`enabled`, `socket`) chooses whether and where to look.
+  When Docker is stopped or refuses the socket, host ports keep working and
+  container ports are withdrawn after the grace period; the failure is logged
+  when it starts and when it ends.
+
 - A port is published only once its server answers. The daemon sends a new port
   one `GET /` on 127.0.0.1 and waits `ready_timeout` (2s) for any reply; a dev
   server that binds before its first build is done is asked again on the next

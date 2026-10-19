@@ -71,6 +71,56 @@ notification each time; a dev server the agent starts binds a stable low port
 and still gets through. A port in `dev_ports` is published even when it falls in
 the range, and `agent_ephemeral_from: 0` turns the check off.
 
+### Docker containers
+
+When Docker runs on the machine, the daemon also asks the Docker Engine API, over
+its unix socket, which ports running containers publish. Each published TCP
+port is treated like a host port: the same mode decides whether it goes up, and
+it is served at `https://<machine>.<tailnet>.ts.net:<port>/`, forwarding to
+`127.0.0.1:<port>`. That's one host with one port per service, not a tailnet
+machine per container. The container's name is the label in notifications and
+in `status`.
+
+The daemon follows Docker's event stream, so a container that starts or stops
+is noticed right away rather than on the next poll. If the stream isn't
+available, it lists the containers on every poll instead.
+
+Which container ports count:
+
+- **Published on all interfaces or on loopback.** `-p 3000:80` and
+  `-p 127.0.0.1:3000:80` count; `-p 192.168.1.20:3000:80` doesn't. Serve forwards
+  to `127.0.0.1`, and a port bound to one LAN address doesn't answer there. It's
+  the same rule host servers follow.
+- **Each port of a range on its own.** `-p 8000-8002:8000-8002` is three ports,
+  each published, notified and withdrawn separately.
+- **TCP only.** UDP ports and ports a container only exposes (`EXPOSE`, no `-p`)
+  are skipped.
+- **Host-network containers come from the host.** With `--network host`, Docker
+  reports no ports; the server listens on the host itself, so the host source
+  finds it and names it after its process. The label below doesn't reach those;
+  use `exclude_ports`.
+- **Never twice.** Docker's proxy process holds every published port on the host
+  too, so the host source sees each container port as well. Docker's answer wins:
+  the port is published once, under the container's name.
+- **In `agent` mode, never.** A container's processes descend from Docker, not
+  from the agent that ran `docker run`, so the ancestry test can't pass. `dev`,
+  `both` and `all` treat container ports exactly like host ports.
+
+To keep a container off the tailnet, label it `ts-autoserve.skip=true`
+(`docker run -l ts-autoserve.skip=true ...`, or `labels:` in Compose). Its ports
+are left alone, including the copy Docker's proxy holds on the host.
+
+The socket is `docker.socket` from the config, else `DOCKER_HOST` when it's a
+`unix://` address, else the first of `/var/run/docker.sock`,
+`~/.docker/run/docker.sock` (Docker Desktop) and `$XDG_RUNTIME_DIR/docker.sock`
+(rootless Docker) that exists. With none of them there, the daemon doesn't look
+for containers. A `DOCKER_HOST` on another machine (`tcp://`, `ssh://`) is
+ignored, since its ports aren't on this one. The user running ts-autoserve needs
+access to the socket, which on Linux usually means the `docker` group. If Docker
+is stopped or the socket refuses the daemon, it says so once in the log, keeps
+publishing host ports, and container ports are withdrawn after the grace period
+as if they had stopped.
+
 ### Waiting for the server to answer
 
 Many dev servers bind their port first and answer later, once the first build
@@ -210,6 +260,10 @@ agent_ephemeral_from: 49152   # in agent mode, ignore ports from here up; 0 disa
 ready_timeout: 2s    # a new port must answer HTTP within this to be published; 0 disables
 ready_max_wait: 1m   # publish a port that never answers after this long; 0 waits forever
 
+docker:
+  enabled: true      # leave out to use Docker when its socket exists; false never looks
+  socket: /var/run/docker.sock   # default: DOCKER_HOST, then the usual places
+
 # Optional. KEY=value lines read into the environment at startup, so token_env
 # can name a variable kept in a file you already have. Variables set in the
 # real environment win. Values may be quoted; $VAR is expanded.
@@ -273,8 +327,8 @@ notify:
 ```
 
 A template sees `.Kind` (`up`, `down`, `start`), `.Port`, `.URL`, `.Proc`,
-`.Source`, `.Ports` (on `start`, every port already served) and `.Label` (the
-process name, or "a local server"). `join` lists ports as `3000, 5173`.
+`.Source` (`host` or `docker`), `.Ports` (on `start`, every port already served)
+and `.Label` (the process or container name, or "a local server"). `join` lists ports as `3000, 5173`.
 
 If the receiving end expects a different JSON shape, `webhook.body` replaces the
 whole body. It sees the same fields plus `.Text`, and `json` quotes a value
@@ -425,9 +479,10 @@ aren't worth naming.
 - **v0.2:** `status` and `status -json`: each published URL with the process
   behind it, in text or in a documented JSON schema. The systemd unit is escaped
   properly, and the tailscaled client and the service installer have tests.
-- **v0.3:** Docker containers with published ports, discovered through the Docker
-  API and mapped the same way. That means one host with one port per service, not
-  one tailnet device per container.
+- **v0.3 (unreleased):** Docker containers with published ports, discovered
+  through the Docker API and mapped the same way. That means one host with one
+  port per service, not one tailnet device per container. A port goes up only
+  once its server answers, and Linux machines without `ss` read `/proc`.
 - **v0.4:** opt-in Funnel per port, and Tailscale Services so a service can get
   its own MagicDNS name instead of sharing the node's.
 

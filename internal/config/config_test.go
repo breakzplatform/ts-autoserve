@@ -143,3 +143,27 @@ func TestReadyProbeRejectsNegativeDurations(t *testing.T) {
 		}
 	}
 }
+
+func TestDockerBlock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for body, want := range map[string]string{
+		"mode: dev\n":                 "auto ",
+		"docker:\n  enabled: false\n": "false ",
+		"docker:\n  enabled: true\n  socket: /run/user/1000/docker.sock\n": "true /run/user/1000/docker.sock",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load(%q): %v", body, err)
+		}
+		got := "auto"
+		if e := cfg.Docker.Enabled; e != nil {
+			got = map[bool]string{true: "true", false: "false"}[*e]
+		}
+		if got += " " + cfg.Docker.Socket; got != want {
+			t.Errorf("%q: got %q, want %q", body, got, want)
+		}
+	}
+}

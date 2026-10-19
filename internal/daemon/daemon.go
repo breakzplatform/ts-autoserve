@@ -33,7 +33,11 @@ type Store interface {
 
 // Daemon watches local ports and mirrors them onto the tailnet.
 type Daemon struct {
-	Cfg       config.Config
+	Cfg config.Config
+	// Sources are asked in order, and the first to report a port owns it. Put
+	// Docker before the host: a published container port also shows up on the
+	// host, held by Docker's proxy process, and the container's name is the
+	// better label.
 	Sources   []discover.Source
 	Pub       Publisher
 	Notifiers []notify.Notifier
@@ -50,6 +54,7 @@ type Daemon struct {
 	owned    map[int]*entry     // ports this daemon published, by port
 	foreign  map[int]bool       // published by someone else: never ours to touch
 	waiting  map[int]time.Time  // listening but not answering yet, since when
+	failing  map[string]bool    // sources whose last answer was an error
 	now      func() time.Time
 	started  bool
 }
@@ -79,6 +84,7 @@ func New(cfg config.Config, srcs []discover.Source, pub Publisher, ns []notify.N
 		owned:     map[int]*entry{},
 		foreign:   map[int]bool{},
 		waiting:   map[int]time.Time{},
+		failing:   map[string]bool{},
 		now:       time.Now,
 	}
 }
@@ -90,6 +96,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	ticker := time.NewTicker(d.Cfg.Interval)
 	defer ticker.Stop()
+	changed := d.watch(ctx)
 	for {
 		if err := d.Poll(ctx); err != nil {
 			slog.Error("poll failed", "err", err)
@@ -99,8 +106,40 @@ func (d *Daemon) Run(ctx context.Context) error {
 			d.shutdown()
 			return nil
 		case <-ticker.C:
+		case <-changed:
 		}
 	}
+}
+
+// watch starts every source that can say when it changed, and merges their
+// signals into one channel. It returns nil, which never fires, when no source
+// can.
+func (d *Daemon) watch(ctx context.Context) <-chan struct{} {
+	var out chan struct{}
+	for _, src := range d.Sources {
+		w, ok := src.(discover.Watcher)
+		if !ok {
+			continue
+		}
+		if out == nil {
+			out = make(chan struct{}, 1)
+		}
+		in := w.Watch(ctx)
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-in:
+					select {
+					case out <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}()
+	}
+	return out
 }
 
 // reclaim sorts out what is already in the serve config at startup.
@@ -392,13 +431,25 @@ func (d *Daemon) shutdown() {
 func (d *Daemon) listening(ctx context.Context) (map[int]discover.Listener, error) {
 	out := map[int]discover.Listener{}
 	var firstErr error
+	answered := 0
 	for _, src := range d.Sources {
 		ls, err := src.Listeners(ctx)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = fmt.Errorf("source %s: %w", src.Name(), err)
 			}
+			// Its ports count as missing, so a failure that lasts withdraws
+			// them after the grace period and a passing one changes nothing.
+			if !d.failing[src.Name()] {
+				d.failing[src.Name()] = true
+				slog.Warn("source failed; its ports count as gone until it answers", "source", src.Name(), "err", err)
+			}
 			continue
+		}
+		answered++
+		if d.failing[src.Name()] {
+			delete(d.failing, src.Name())
+			slog.Info("source answers again", "source", src.Name())
 		}
 		for _, l := range ls {
 			if _, dup := out[l.Port]; !dup {
@@ -406,7 +457,10 @@ func (d *Daemon) listening(ctx context.Context) (map[int]discover.Listener, erro
 			}
 		}
 	}
-	if len(out) == 0 && firstErr != nil {
+	// Only when no source answered is there nothing to go on. One that did,
+	// even with nothing listening, is a real answer: without it, ports of a
+	// failing Docker would stay published while nothing else listened.
+	if answered == 0 && firstErr != nil {
 		return nil, firstErr
 	}
 	return out, nil
@@ -428,10 +482,11 @@ func (d *Daemon) candidates(ctx context.Context) (map[int]discover.Listener, err
 	return out, nil
 }
 
-// wanted applies the mode. Exclusions win over everything: a port listed there
-// is never published, however it was started.
+// wanted applies the mode. Exclusions win over everything: a port listed there,
+// or claimed by a container that opted out, is never published, however it
+// was started.
 func (d *Daemon) wanted(l discover.Listener) bool {
-	if d.Cfg.Exclude.Has(l.Port) {
+	if l.Skip || d.Cfg.Exclude.Has(l.Port) {
 		return false
 	}
 	switch d.Cfg.Mode {
