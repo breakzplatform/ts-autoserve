@@ -24,6 +24,11 @@ A small daemon polls the machine's listening TCP sockets (`lsof` on macOS,
 mapping through tailscaled's local API. When the port goes away, it removes the
 mapping.
 
+On a Linux machine without `ss`, such as Alpine with only busybox, or with an
+`ss` that fails, the daemon reads `/proc/net/tcp` and `/proc/net/tcp6` itself
+and finds the process behind each socket in `/proc/<pid>/fd`. Like `ss` run
+without root, that names only your own processes.
+
 Tailscale handles TLS and identity. Only devices in your tailnet can reach the
 published ports, and only if your tailnet policy lets them.
 

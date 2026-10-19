@@ -6,13 +6,13 @@ import (
 	"net"
 	"net/netip"
 	"os/exec"
-	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
 )
 
-// Host reads listening TCP sockets from the OS: lsof on macOS/BSD, ss on Linux.
+// Host reads listening TCP sockets from the OS: lsof on macOS/BSD, ss on Linux
+// (or /proc, where there is no ss).
 //
 // Only loopback and wildcard binds count. A server bound to one LAN address is
 // deliberately not ours to publish.
@@ -23,7 +23,7 @@ func (Host) Name() string { return "host" }
 func (h Host) Listeners(ctx context.Context) ([]Listener, error) {
 	switch runtime.GOOS {
 	case "linux":
-		return h.fromSS(ctx)
+		return h.fromLinux(ctx)
 	default:
 		return h.fromLsof(ctx)
 	}
@@ -59,39 +59,6 @@ func (Host) fromLsof(ctx context.Context) ([]Listener, error) {
 	}
 	return values(seen), nil
 }
-
-// ss -lntpH, one row per socket:
-//
-//	LISTEN 0 511 127.0.0.1:5173 0.0.0.0:* users:(("node",pid=812,fd=23))
-func (Host) fromSS(ctx context.Context) ([]Listener, error) {
-	out, err := exec.CommandContext(ctx, "ss", "-lntpH").Output()
-	if err != nil {
-		return nil, fmt.Errorf("ss: %w", err)
-	}
-	seen := map[int]Listener{}
-	for _, line := range strings.Split(string(out), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 4 {
-			continue
-		}
-		port, ok := localPort(f[3])
-		if !ok {
-			continue
-		}
-		if _, dup := seen[port]; dup {
-			continue
-		}
-		l := Listener{Port: port, Source: "host"}
-		if m := ssProc.FindStringSubmatch(line); m != nil {
-			l.Proc = m[1]
-			l.PID, _ = strconv.Atoi(m[2])
-		}
-		seen[port] = l
-	}
-	return values(seen), nil
-}
-
-var ssProc = regexp.MustCompile(`users:\(\("([^"]+)",pid=(\d+)`)
 
 // localPort accepts the address forms that mean "reachable on this machine":
 // wildcard (*:3000, 0.0.0.0:3000, [::]:3000) and loopback (127.0.0.1, [::1]).

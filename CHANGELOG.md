@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- On Linux without `ss` (Alpine with only busybox, for one), or when `ss`
+  fails, listening ports are read from `/proc/net/tcp` and `/proc/net/tcp6`,
+  and the process behind each from `/proc/<pid>/fd`. The daemon used to fail
+  every poll there.
+
+### Fixed
+
+- When `ss` lists a port twice, once for IPv4 and once for IPv6, the socket that
+  names its process wins, so `status` and the notification no longer lose the
+  process name depending on the order `ss` printed them in.
+
 ## [0.2.1] - 2026-11-06
 
 ### Security

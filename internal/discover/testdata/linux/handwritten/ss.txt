@@ -1,0 +1,6 @@
+LISTEN 0      511          *:3000         *:*    users:(("node",pid=812,fd=23),("node",pid=813,fd=23))
+LISTEN 0      511       [::]:5173      [::]:*    users:(("node",pid=913,fd=21))
+LISTEN 0      511      [::1]:4321      [::]:*    users:(("node",pid=914,fd=19))
+LISTEN 0      4096 127.0.0.53%lo:53     0.0.0.0:*
+LISTEN 0      4096 [fe80::1%eth0]:9000   [::]:*    users:(("python3",pid=77,fd=5))
+LISTEN 0      511      [::]:5173      [::]:*    users:(("node",pid=913,fd=22))
