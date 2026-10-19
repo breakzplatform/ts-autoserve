@@ -44,6 +44,10 @@ type Endpoint struct {
 	// when nothing local listens there: the server is stopped, or the mapping
 	// does not point at a loopback port.
 	Process *Process `json:"process"`
+	// Source is where discovery found that process: "host" for the machine's
+	// own sockets, "docker" for a port a container publishes. Empty when
+	// Process is nil.
+	Source string `json:"source"`
 }
 
 // Process is a local process listening on a port.
@@ -51,8 +55,15 @@ type Process struct {
 	// PID is 0 when the OS does not say who owns the socket, as ss does for
 	// another user's process.
 	PID int `json:"pid"`
-	// Name is the command name as lsof or ss report it, empty when unknown.
+	// Name is the command name as lsof or ss report it, or the container
+	// name for a Docker port; empty when unknown.
 	Name string `json:"name"`
+}
+
+// Listening is what discovery found on a local port.
+type Listening struct {
+	Process Process
+	Source  string // "host" or "docker"
 }
 
 // Service is the state of the OS user service.
@@ -70,9 +81,9 @@ type Published struct {
 }
 
 // Build assembles a report. managed is the set of ports the daemon published;
-// listening maps each local listening port to its process, as the daemon's own
-// discovery reports it.
-func Build(node string, published []Published, managed map[int]bool, listening map[int]Process, svc Service) Report {
+// listening maps each local listening port to its process and source, as the
+// daemon's own discovery reports it.
+func Build(node string, published []Published, managed map[int]bool, listening map[int]Listening, svc Service) Report {
 	endpoints := make([]Endpoint, 0, len(published))
 	for _, p := range published {
 		e := Endpoint{
@@ -82,8 +93,10 @@ func Build(node string, published []Published, managed map[int]bool, listening m
 			Managed: managed[p.Port],
 		}
 		if target, ok := LocalTarget(p.Proxy); ok {
-			if proc, ok := listening[target]; ok {
+			if l, ok := listening[target]; ok {
+				proc := l.Process
 				e.Process = &proc
+				e.Source = l.Source
 			}
 		}
 		endpoints = append(endpoints, e)
@@ -155,13 +168,19 @@ func WriteText(w io.Writer, r Report) {
 		if target == "" {
 			target = "-"
 		}
-		fmt.Fprintf(tw, "  %s\t->  %s\t(%s)\t%s\n", e.URL, strings.TrimPrefix(target, "http://"), origin, describe(e.Process))
+		fmt.Fprintf(tw, "  %s\t->  %s\t(%s)\t%s\n", e.URL, strings.TrimPrefix(target, "http://"), origin, describe(e.Process, e.Source))
 	}
 	tw.Flush()
 }
 
 // describe names the process behind an endpoint in a few words.
-func describe(p *Process) string {
+func describe(p *Process, source string) string {
+	if p != nil && source == "docker" {
+		if p.Name == "" {
+			return "container"
+		}
+		return "container " + p.Name
+	}
 	switch {
 	case p == nil:
 		return "not listening"

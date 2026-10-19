@@ -21,18 +21,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   When Docker is stopped or refuses the socket, host ports keep working and
   container ports are withdrawn after the grace period; the failure is logged
   when it starts and when it ends.
-
 - A port is published only once its server answers. The daemon sends a new port
   one `GET /` on 127.0.0.1 and waits `ready_timeout` (2s) for any reply; a dev
   server that binds before its first build is done is asked again on the next
   poll, so the notification no longer brings a URL that fails with a 502. A
   port that never answers is published after `ready_max_wait` (1m) anyway.
   `ready_timeout: 0` restores publishing on bind.
-
 - On Linux without `ss` (Alpine with only busybox, for one), or when `ss`
   fails, listening ports are read from `/proc/net/tcp` and `/proc/net/tcp6`,
   and the process behind each from `/proc/<pid>/fd`. The daemon used to fail
   every poll there.
+- `status` names where each process was found: `"source": "host"` or
+  `"docker"` in `-json`, and `container <name>` in the text. The field is new,
+  so the schema stays at version 1.
 
 ### Fixed
 

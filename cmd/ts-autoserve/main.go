@@ -213,7 +213,7 @@ func statusCommand(cfgPath string, asJSON bool) error {
 	}
 	// The same discovery the daemon polls with names the process behind each
 	// port. Without it the report still stands, only with no processes in it.
-	listening := map[int]status.Process{}
+	listening := map[int]status.Listening{}
 	for _, src := range sources(ctx, cfg.Docker) {
 		ls, err := src.Listeners(ctx)
 		if err != nil {
@@ -221,7 +221,7 @@ func statusCommand(cfgPath string, asJSON bool) error {
 		}
 		for _, l := range ls {
 			if _, dup := listening[l.Port]; !dup { // the daemon's precedence: first source wins
-				listening[l.Port] = status.Process{PID: l.PID, Name: l.Proc}
+				listening[l.Port] = status.Listening{Process: status.Process{PID: l.PID, Name: l.Proc}, Source: l.Source}
 			}
 		}
 	}

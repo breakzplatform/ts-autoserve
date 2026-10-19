@@ -379,13 +379,15 @@ service: running (active)
 published:
   https://laptop.example-tailnet.ts.net:3000/  ->  127.0.0.1:3000  (ts-autoserve)  node (pid 812)
   https://laptop.example-tailnet.ts.net:5173/  ->  127.0.0.1:5173  (ts-autoserve)  node (pid 913)
+  https://laptop.example-tailnet.ts.net:8080/  ->  127.0.0.1:8080  (ts-autoserve)  container api
   https://laptop.example-tailnet.ts.net:8443/  ->  127.0.0.1:9000  (manual)        not listening
 ```
 
 `ts-autoserve` marks a port this daemon published; `manual` is a mapping you
 set up yourself, which the daemon never touches. The process comes from the
-same discovery the daemon uses (`lsof` on macOS, `ss` on Linux), looked up on
-the local port the mapping forwards to. `not listening` means nothing local
+same discovery the daemon uses (`lsof` on macOS, `ss` or `/proc` on Linux, and
+Docker), looked up on the local port the mapping forwards to; a container's port
+shows as `container <name>`. `not listening` means nothing local
 listens there right now.
 
 `status -json` prints the same report for scripts and agents:
@@ -400,14 +402,24 @@ listens there right now.
       "url": "https://laptop.example-tailnet.ts.net:3000/",
       "proxy": "http://127.0.0.1:3000",
       "managed": true,
-      "process": {"pid": 812, "name": "node"}
+      "process": {"pid": 812, "name": "node"},
+      "source": "host"
+    },
+    {
+      "port": 8080,
+      "url": "https://laptop.example-tailnet.ts.net:8080/",
+      "proxy": "http://127.0.0.1:8080",
+      "managed": true,
+      "process": {"pid": 0, "name": "api"},
+      "source": "docker"
     },
     {
       "port": 8443,
       "url": "https://laptop.example-tailnet.ts.net:8443/",
       "proxy": "http://127.0.0.1:9000",
       "managed": false,
-      "process": null
+      "process": null,
+      "source": ""
     }
   ],
   "service": {
@@ -429,8 +441,9 @@ listens there right now.
 | `endpoints[].proxy` | string | Where the port forwards to, such as `http://127.0.0.1:3000`. Empty when the mapping is not a reverse proxy (static text or files). |
 | `endpoints[].managed` | boolean | `true` if ts-autoserve published the port, `false` for a mapping set up by hand. |
 | `endpoints[].process` | object or null | The process listening on the local port in `proxy`. `null` when nothing local listens there, or when `proxy` is not a loopback address. Added in 0.2.0. |
-| `endpoints[].process.pid` | number | Its process ID, `0` when the OS won't say (on Linux, `ss` only names processes of the user running `status`). |
-| `endpoints[].process.name` | string | Its command name as `lsof` or `ss` reports it, empty when unknown. |
+| `endpoints[].process.pid` | number | Its process ID, `0` when the OS won't say (on Linux, only processes of the user running `status` are named) and for a container. |
+| `endpoints[].process.name` | string | Its command name as `lsof` or `ss` reports it, or the container's name; empty when unknown. |
+| `endpoints[].source` | string | Where that process was found: `host` for the machine's own sockets, `docker` for a port a container publishes. Empty when `process` is `null`. Added in 0.3.0. |
 | `service.installed` | boolean | The launchd agent or systemd user unit exists. |
 | `service.running` | boolean | It is running now. |
 | `service.detail` | string | What launchd or systemd reports, such as `pid 42` or `active`. |
