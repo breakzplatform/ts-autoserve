@@ -71,6 +71,22 @@ notification each time; a dev server the agent starts binds a stable low port
 and still gets through. A port in `dev_ports` is published even when it falls in
 the range, and `agent_ephemeral_from: 0` turns the check off.
 
+### Waiting for the server to answer
+
+Many dev servers bind their port first and answer later, once the first build
+is done. Publishing at bind time sends the phone a URL that fails with a 502
+until then. So before publishing a new port, the daemon sends it one plain
+`GET /` on `127.0.0.1`, the address Serve forwards to, and waits up to
+`ready_timeout` (2 seconds) for a reply. Any reply counts, a 404 or a 403
+included. A port that doesn't answer stays unpublished and is asked again on
+the next poll; its notification goes out once it's published.
+
+A port that never answers HTTP may still be worth publishing, so after
+`ready_max_wait` (a minute) it's published anyway, with a warning in the log.
+That also catches a server bound only to `::1`, which Serve can't reach either.
+`ready_max_wait: 0` waits forever, and `ready_timeout: 0` turns the probe off
+and publishes on bind, as before 0.3.
+
 ## Install
 
 <details>
@@ -191,6 +207,8 @@ port_range: ["3000-9999"]   # only used by mode "all"
 
 agent_pattern: "claude|codex|cursor|windsurf|antigravity|\\bagy\\b|aider|opencode|goose|devin|copilot|\\bgrok\\b"
 agent_ephemeral_from: 49152   # in agent mode, ignore ports from here up; 0 disables
+ready_timeout: 2s    # a new port must answer HTTP within this to be published; 0 disables
+ready_max_wait: 1m   # publish a port that never answers after this long; 0 waits forever
 
 # Optional. KEY=value lines read into the environment at startup, so token_env
 # can name a variable kept in a file you already have. Variables set in the

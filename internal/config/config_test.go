@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestDefaultAgentPatternMatchesAgents(t *testing.T) {
@@ -106,5 +107,39 @@ func TestParseMode(t *testing.T) {
 	}
 	if _, err := ParseMode("agents"); err == nil {
 		t.Error("ParseMode accepted an unknown mode")
+	}
+}
+
+func TestReadyProbeDefaultsAndOverrides(t *testing.T) {
+	cfg, err := Load("no-such-config.yaml")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if *cfg.ReadyTimeout != Duration(2*time.Second) || *cfg.ReadyMaxWait != Duration(time.Minute) {
+		t.Errorf("defaults: ready_timeout %v, ready_max_wait %v", *cfg.ReadyTimeout, *cfg.ReadyMaxWait)
+	}
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("ready_timeout: 0\nready_max_wait: 30s\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err = Load(path); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	// An explicit 0 turns the probe off rather than falling back to the default.
+	if *cfg.ReadyTimeout != 0 || *cfg.ReadyMaxWait != Duration(30*time.Second) {
+		t.Errorf("file: ready_timeout %v, ready_max_wait %v", *cfg.ReadyTimeout, *cfg.ReadyMaxWait)
+	}
+}
+
+func TestReadyProbeRejectsNegativeDurations(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for _, body := range []string{"ready_timeout: -1s\n", "ready_max_wait: -1s\n", "ready_timeout: 5\n"} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path); err == nil {
+			t.Errorf("Load accepted %q", body)
+		}
 	}
 }

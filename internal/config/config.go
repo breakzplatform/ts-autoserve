@@ -30,6 +30,25 @@ const (
 
 func ptr[T any](v T) *T { return &v }
 
+// Duration is a time.Duration that also takes a bare 0 in the file, which
+// yaml.v3 refuses for time.Duration: "ready_timeout: 0" reads as off, the way
+// the README writes it.
+type Duration time.Duration
+
+// UnmarshalYAML accepts "2s", "1m30s" and 0.
+func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
+	if n.Value == "0" {
+		*d = 0
+		return nil
+	}
+	v, err := time.ParseDuration(n.Value)
+	if err != nil {
+		return fmt.Errorf("line %d: %w", n.Line, err)
+	}
+	*d = Duration(v)
+	return nil
+}
+
 // Config is the on-disk configuration.
 type Config struct {
 	Mode         Mode          `yaml:"mode"`
@@ -43,9 +62,16 @@ type Config struct {
 	// An agent's own RPC sockets land in this range; a dev server it starts does
 	// not. 0 turns the check off. Ports in dev_ports are published anyway.
 	// A pointer, so an explicit 0 in the file is told apart from an absent field.
-	AgentEphemeralFrom *int   `yaml:"agent_ephemeral_from"`
-	EnvFile            string `yaml:"env_file"` // KEY=value file read into the environment at startup
-	Notify             Notify `yaml:"notify"`
+	AgentEphemeralFrom *int `yaml:"agent_ephemeral_from"`
+	// ReadyTimeout is how long a new port gets to answer an HTTP request before
+	// it is published. A server that binds before it can serve is retried on
+	// the next poll. 0 publishes on bind, as before 0.3.
+	ReadyTimeout *Duration `yaml:"ready_timeout"`
+	// ReadyMaxWait is how long a port that never answers waits before it is
+	// published anyway: it may speak something other than HTTP. 0 waits forever.
+	ReadyMaxWait *Duration `yaml:"ready_max_wait"`
+	EnvFile      string    `yaml:"env_file"` // KEY=value file read into the environment at startup
+	Notify       Notify    `yaml:"notify"`
 
 	Dev     portset.Set    `yaml:"-"`
 	Exclude portset.Set    `yaml:"-"`
@@ -138,6 +164,8 @@ func Default() Config {
 		// IANA ephemeral range. Agents talk to their own helpers over sockets the
 		// kernel hands out from here, and those come and go with every call.
 		AgentEphemeralFrom: ptr(49152),
+		ReadyTimeout:       ptr(Duration(2 * time.Second)),
+		ReadyMaxWait:       ptr(Duration(time.Minute)),
 	}
 }
 
@@ -227,6 +255,12 @@ func merge(base, file Config) Config {
 	if file.AgentEphemeralFrom != nil {
 		base.AgentEphemeralFrom = file.AgentEphemeralFrom
 	}
+	if file.ReadyTimeout != nil {
+		base.ReadyTimeout = file.ReadyTimeout
+	}
+	if file.ReadyMaxWait != nil {
+		base.ReadyMaxWait = file.ReadyMaxWait
+	}
 	base.EnvFile = file.EnvFile
 	base.Notify = file.Notify
 	return base
@@ -252,6 +286,12 @@ func compile(cfg Config) (Config, error) {
 	case ModeDev, ModeAgent, ModeBoth, ModeAll:
 	default:
 		return cfg, fmt.Errorf("mode %q: want dev, agent, both or all", cfg.Mode)
+	}
+	if cfg.ReadyTimeout != nil && *cfg.ReadyTimeout < 0 {
+		return cfg, fmt.Errorf("ready_timeout %v: want 0 (off) or more", time.Duration(*cfg.ReadyTimeout))
+	}
+	if cfg.ReadyMaxWait != nil && *cfg.ReadyMaxWait < 0 {
+		return cfg, fmt.Errorf("ready_max_wait %v: want 0 (forever) or more", time.Duration(*cfg.ReadyMaxWait))
 	}
 	if cfg.Grace < 1 {
 		cfg.Grace = 1

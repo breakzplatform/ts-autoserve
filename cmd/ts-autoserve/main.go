@@ -17,11 +17,13 @@ import (
 	"runtime/debug"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/breakzplatform/ts-autoserve/internal/config"
 	"github.com/breakzplatform/ts-autoserve/internal/daemon"
 	"github.com/breakzplatform/ts-autoserve/internal/discover"
 	"github.com/breakzplatform/ts-autoserve/internal/notify"
+	"github.com/breakzplatform/ts-autoserve/internal/probe"
 	"github.com/breakzplatform/ts-autoserve/internal/service"
 	"github.com/breakzplatform/ts-autoserve/internal/state"
 	"github.com/breakzplatform/ts-autoserve/internal/status"
@@ -323,10 +325,18 @@ func run(cfgPath, mode string, once, dryRun bool) error {
 	d.Messages = messages
 	d.DryRun = dryRun
 	d.Store = state.New(state.DefaultPath())
+	// Probe the address Serve forwards to: answering there is what keeps the
+	// published URL from failing.
+	readyTimeout := time.Duration(*cfg.ReadyTimeout)
+	if readyTimeout > 0 {
+		d.Ready = func(ctx context.Context, port int) bool {
+			return probe.HTTP(ctx, fmt.Sprintf("127.0.0.1:%d", port), readyTimeout) == nil
+		}
+	}
 
 	slog.Info("ts-autoserve starting",
 		"version", buildVersion(), "node", host, "mode", cfg.Mode,
-		"interval", cfg.Interval, "grace", cfg.Grace, "dry_run", dryRun,
+		"interval", cfg.Interval, "grace", cfg.Grace, "ready_timeout", readyTimeout, "dry_run", dryRun,
 		"state", state.DefaultPath())
 
 	if once {

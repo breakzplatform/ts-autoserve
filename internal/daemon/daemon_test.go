@@ -3,7 +3,9 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/breakzplatform/ts-autoserve/internal/config"
 	"github.com/breakzplatform/ts-autoserve/internal/discover"
@@ -593,5 +595,159 @@ func TestAgentEphemeralPortIsNotPublishedInBothMode(t *testing.T) {
 	}
 	if pub.published[55059] {
 		t.Errorf("ephemeral port 55059 was published in mode both")
+	}
+}
+
+// fakeReady answers for the ports in up, and counts the probes.
+type fakeReady struct {
+	mu     sync.Mutex
+	up     map[int]bool
+	probes int
+}
+
+func (f *fakeReady) ready(_ context.Context, port int) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.probes++
+	return f.up[port]
+}
+
+func TestPortIsNotPublishedUntilItAnswers(t *testing.T) {
+	ctx := context.Background()
+	src := &fakeSource{ports: []int{3000}}
+	pub := newFakePub()
+	rec := &recorder{}
+	d := New(testConfig(t), []discover.Source{src}, pub, []notify.Notifier{rec})
+	probe := &fakeReady{up: map[int]bool{}}
+	d.Ready = probe.ready
+
+	// Bound, still building: nothing is published and nothing is announced.
+	for range 3 {
+		if err := d.Poll(ctx); err != nil {
+			t.Fatalf("Poll: %v", err)
+		}
+	}
+	if len(pub.published) != 0 || len(rec.events) != 0 {
+		t.Fatalf("published %v, events %+v; want nothing before it answers", pub.published, rec.events)
+	}
+
+	// It answers: published, and announced as a port coming up, since the
+	// daemon was already running when it did.
+	probe.up[3000] = true
+	if err := d.Poll(ctx); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if !pub.published[3000] {
+		t.Fatal("port 3000 not published once it answered")
+	}
+	if len(rec.events) != 1 || rec.events[0].Kind != "up" || rec.events[0].Port != 3000 {
+		t.Fatalf("events = %+v, want one up event for 3000", rec.events)
+	}
+
+	// Once published it is not probed again.
+	before := probe.probes
+	if err := d.Poll(ctx); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if probe.probes != before {
+		t.Errorf("probed a published port %d more times", probe.probes-before)
+	}
+}
+
+func TestPortThatNeverAnswersIsPublishedAfterMaxWait(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	wait := config.Duration(time.Minute)
+	cfg.ReadyMaxWait = &wait
+	src := &fakeSource{ports: []int{3000}}
+	pub := newFakePub()
+	d := New(cfg, []discover.Source{src}, pub, nil)
+	d.Ready = (&fakeReady{}).ready
+	now := time.Unix(1_000_000, 0)
+	d.now = func() time.Time { return now }
+
+	if err := d.Poll(ctx); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	now = now.Add(59 * time.Second)
+	if err := d.Poll(ctx); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if pub.published[3000] {
+		t.Fatal("published before ready_max_wait ran out")
+	}
+	now = now.Add(time.Second)
+	if err := d.Poll(ctx); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if !pub.published[3000] {
+		t.Fatal("not published after ready_max_wait")
+	}
+}
+
+func TestMaxWaitZeroWaitsForever(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	zero := config.Duration(0)
+	cfg.ReadyMaxWait = &zero
+	pub := newFakePub()
+	d := New(cfg, []discover.Source{&fakeSource{ports: []int{3000}}}, pub, nil)
+	d.Ready = (&fakeReady{}).ready
+	now := time.Unix(1_000_000, 0)
+	d.now = func() time.Time { return now }
+	for range 3 {
+		if err := d.Poll(ctx); err != nil {
+			t.Fatalf("Poll: %v", err)
+		}
+		now = now.Add(24 * time.Hour)
+	}
+	if pub.published[3000] {
+		t.Fatal("published a port that never answered, with ready_max_wait 0")
+	}
+}
+
+func TestWaitStartsOverWhenThePortGoesAway(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	wait := config.Duration(time.Minute)
+	cfg.ReadyMaxWait = &wait
+	src := &fakeSource{ports: []int{3000}}
+	pub := newFakePub()
+	d := New(cfg, []discover.Source{src}, pub, nil)
+	d.Ready = (&fakeReady{}).ready
+	now := time.Unix(1_000_000, 0)
+	d.now = func() time.Time { return now }
+
+	if err := d.Poll(ctx); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	// The server dies before it answers, and a new one binds much later: its
+	// wait starts from scratch rather than from the first one's.
+	src.ports = nil
+	now = now.Add(10 * time.Minute)
+	if err := d.Poll(ctx); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	src.ports = []int{3000}
+	if err := d.Poll(ctx); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if pub.published[3000] {
+		t.Fatal("a new server inherited the wait of one that stopped")
+	}
+}
+
+func TestDryRunReportsOnlyAnsweringPorts(t *testing.T) {
+	ctx := context.Background()
+	pub := newFakePub()
+	d := New(testConfig(t), []discover.Source{&fakeSource{ports: []int{3000, 8080}}}, pub, nil)
+	d.DryRun = true
+	probe := &fakeReady{up: map[int]bool{8080: true}}
+	d.Ready = probe.ready
+	if err := d.Poll(ctx); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if probe.probes != 2 || len(pub.published) != 0 {
+		t.Fatalf("probes %d, published %v; want both probed and nothing changed", probe.probes, pub.published)
 	}
 }

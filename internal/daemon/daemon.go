@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/breakzplatform/ts-autoserve/internal/agent"
@@ -39,11 +40,17 @@ type Daemon struct {
 	Messages  *notify.Messages // nil: the built-in text
 	Store     Store
 	DryRun    bool
+	// Ready reports whether the server on a new port answers yet. A port that
+	// does not is left for the next poll, so nobody is handed a URL that
+	// fails. Nil publishes a port as soon as it listens.
+	Ready func(ctx context.Context, port int) bool
 
 	spawned  func(pid int) bool // the ancestry walk; agent.Detector.Spawned
 	ancestry map[process]bool   // spawned's verdict, for processes still listening
 	owned    map[int]*entry     // ports this daemon published, by port
 	foreign  map[int]bool       // published by someone else: never ours to touch
+	waiting  map[int]time.Time  // listening but not answering yet, since when
+	now      func() time.Time
 	started  bool
 }
 
@@ -71,6 +78,8 @@ func New(cfg config.Config, srcs []discover.Source, pub Publisher, ns []notify.N
 		ancestry:  map[process]bool{},
 		owned:     map[int]*entry{},
 		foreign:   map[int]bool{},
+		waiting:   map[int]time.Time{},
+		now:       time.Now,
 	}
 }
 
@@ -200,6 +209,11 @@ func (d *Daemon) Poll(ctx context.Context) error {
 // publishNew publishes the candidates we do not already own, in one batch, and
 // returns the ports that went up.
 func (d *Daemon) publishNew(ctx context.Context, live map[int]discover.Listener) []int {
+	for port := range d.waiting {
+		if _, ok := live[port]; !ok {
+			delete(d.waiting, port) // stopped before it ever answered
+		}
+	}
 	var fresh []int
 	for port := range live {
 		if e, ok := d.owned[port]; ok {
@@ -215,6 +229,9 @@ func (d *Daemon) publishNew(ctx context.Context, live map[int]discover.Listener)
 		return nil
 	}
 	sort.Ints(fresh)
+	if fresh = d.answering(ctx, fresh); len(fresh) == 0 {
+		return nil
+	}
 
 	if d.DryRun {
 		for _, port := range fresh {
@@ -263,6 +280,55 @@ func (d *Daemon) publishNew(ctx context.Context, live map[int]discover.Listener)
 		}
 	}
 	return fresh
+}
+
+// answering keeps the ports whose server answers. They are probed together,
+// so one slow server holds up a poll by one timeout, not one per port.
+//
+// A port that never answers HTTP may still be worth publishing -- a server
+// that speaks something else, or a slow first build -- so after ReadyMaxWait
+// it goes up anyway.
+func (d *Daemon) answering(ctx context.Context, ports []int) []int {
+	if d.Ready == nil {
+		return ports
+	}
+	ok := make([]bool, len(ports))
+	var wg sync.WaitGroup
+	for i, port := range ports {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ok[i] = d.Ready(ctx, port)
+		}()
+	}
+	wg.Wait()
+
+	keep := ports[:0]
+	for i, port := range ports {
+		since, seen := d.waiting[port]
+		switch {
+		case ok[i]:
+			if seen {
+				slog.Info("answering now", "port", port, "waited", d.now().Sub(since).Round(time.Second))
+			}
+		case !seen:
+			d.waiting[port] = d.now()
+			slog.Info("listening but not answering yet; waiting", "port", port)
+			continue
+		case !d.waitedOut(since):
+			continue
+		default:
+			slog.Warn("never answered HTTP; publishing anyway", "port", port, "waited", d.now().Sub(since).Round(time.Second))
+		}
+		delete(d.waiting, port)
+		keep = append(keep, port)
+	}
+	return keep
+}
+
+func (d *Daemon) waitedOut(since time.Time) bool {
+	limit := d.Cfg.ReadyMaxWait
+	return limit != nil && *limit > 0 && d.now().Sub(since) >= time.Duration(*limit)
 }
 
 // withdrawGone drops the ports we own that have been absent for the grace
