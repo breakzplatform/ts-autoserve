@@ -43,6 +43,9 @@ type Endpoint struct {
 	// Funnel is true when the port is open to the public internet through
 	// Funnel, not only to the tailnet.
 	Funnel bool `json:"funnel"`
+	// ServiceURL is the port's own name, when a Tailscale Service serves the
+	// same local target: https://web.<tailnet>.ts.net/. Empty otherwise.
+	ServiceURL string `json:"service_url"`
 	// Process is what listens on the local port the mapping forwards to. Nil
 	// when nothing local listens there: the server is stopped, or the mapping
 	// does not point at a loopback port.
@@ -82,6 +85,8 @@ type Published struct {
 	Port   int
 	Proxy  string
 	Funnel bool // also open to the public internet
+	// ServiceURL is the Tailscale Service that serves the same target, if any.
+	ServiceURL string
 }
 
 // Build assembles a report. managed is the set of ports the daemon published;
@@ -91,11 +96,12 @@ func Build(node string, published []Published, managed map[int]bool, listening m
 	endpoints := make([]Endpoint, 0, len(published))
 	for _, p := range published {
 		e := Endpoint{
-			Port:    p.Port,
-			URL:     fmt.Sprintf("https://%s:%d/", node, p.Port),
-			Proxy:   p.Proxy,
-			Managed: managed[p.Port],
-			Funnel:  p.Funnel,
+			Port:       p.Port,
+			URL:        fmt.Sprintf("https://%s:%d/", node, p.Port),
+			Proxy:      p.Proxy,
+			Managed:    managed[p.Port],
+			Funnel:     p.Funnel,
+			ServiceURL: p.ServiceURL,
 		}
 		if target, ok := LocalTarget(p.Proxy); ok {
 			if l, ok := listening[target]; ok {
@@ -176,7 +182,11 @@ func WriteText(w io.Writer, r Report) {
 		if target == "" {
 			target = "-"
 		}
-		fmt.Fprintf(tw, "  %s\t->  %s\t(%s)\t%s\n", e.URL, strings.TrimPrefix(target, "http://"), origin, describe(e.Process, e.Source))
+		who := describe(e.Process, e.Source)
+		if e.ServiceURL != "" {
+			who += ", also " + e.ServiceURL
+		}
+		fmt.Fprintf(tw, "  %s\t->  %s\t(%s)\t%s\n", e.URL, strings.TrimPrefix(target, "http://"), origin, who)
 	}
 	tw.Flush()
 }

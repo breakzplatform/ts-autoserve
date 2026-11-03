@@ -39,6 +39,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   public, and `status` shows `public` (`"funnel"` in `-json`). A mapping
   re-adopted after the list changed is written again, so a port taken off the
   list stops being public.
+- `services`: a port can also get its own MagicDNS name through Tailscale
+  Services (beta). `"5173": web` serves it at `https://web.<tailnet>.ts.net/`
+  while it is published and advertises `svc:web` in the meantime. Services must
+  exist in the admin console and the machine must be a tagged node; the daemon
+  checks the tag at startup. The notification carries `service_url`, and so
+  does `status`.
 - `-version`, the same as the `version` command.
 - `status` names where each process was found: `"source": "host"` or
   `"docker"` in `-json`, and `container <name>` in the text. The field is new,

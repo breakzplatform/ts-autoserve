@@ -969,3 +969,36 @@ func TestReclaimRewritesReAdoptedMappings(t *testing.T) {
 		t.Fatalf("publishes %v in %d calls, want 8443 rewritten once", pub.publishes, pub.calls)
 	}
 }
+
+// namingPub is a publisher that gives some ports a Tailscale Service name.
+type namingPub struct {
+	*fakePub
+	names map[int]string
+}
+
+func (n namingPub) ServiceURL(_ context.Context, port int) (string, bool) {
+	u, ok := n.names[port]
+	return u, ok
+}
+
+func TestUpEventCarriesTheServiceURL(t *testing.T) {
+	ctx := context.Background()
+	src := &fakeSource{}
+	pub := namingPub{newFakePub(), map[int]string{5173: "https://web.example.ts.net/"}}
+	rec := &recorder{}
+	d := New(testConfig(t), []discover.Source{src}, pub, []notify.Notifier{rec})
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	src.ports = []int{3000, 5173}
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := map[int]string{}
+	for _, ev := range rec.events {
+		got[ev.Port] = ev.ServiceURL
+	}
+	if got[5173] != "https://web.example.ts.net/" || got[3000] != "" {
+		t.Fatalf("service URLs by port = %v", got)
+	}
+}

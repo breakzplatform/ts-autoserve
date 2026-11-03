@@ -23,6 +23,12 @@ type Publisher interface {
 	URL(ctx context.Context, port int) (string, error)
 }
 
+// ServiceNamer is a Publisher that can also give a port its own name, a
+// Tailscale Service; the "up" notification carries that URL too.
+type ServiceNamer interface {
+	ServiceURL(ctx context.Context, port int) (string, bool)
+}
+
 // Store remembers the ports this daemon published, so a later run can tell
 // them from the mappings the user made. A nil Store means no memory, and the
 // daemon then withdraws nothing it finds at startup.
@@ -333,7 +339,7 @@ func (d *Daemon) publishNew(ctx context.Context, live map[int]discover.Listener)
 		if d.started {
 			d.notify(ctx, notify.Event{
 				Kind: "up", Port: port, URL: url, Proc: l.Proc, Source: l.Source,
-				Public: d.Cfg.Funnel[port],
+				Public: d.Cfg.Funnel[port], ServiceURL: d.serviceURL(ctx, port),
 			})
 		}
 	}
@@ -387,6 +393,15 @@ func (d *Daemon) answering(ctx context.Context, ports []int) []int {
 func (d *Daemon) waitedOut(since time.Time) bool {
 	limit := d.Cfg.ReadyMaxWait
 	return limit != nil && *limit > 0 && d.now().Sub(since) >= time.Duration(*limit)
+}
+
+func (d *Daemon) serviceURL(ctx context.Context, port int) string {
+	if n, ok := d.Pub.(ServiceNamer); ok {
+		if u, ok := n.ServiceURL(ctx, port); ok {
+			return u
+		}
+	}
+	return ""
 }
 
 // withdrawGone drops the ports we own that have been absent for the grace

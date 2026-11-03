@@ -52,6 +52,11 @@ ready_max_wait: 1m
 # 10000, the ports Funnel serves. Read SECURITY.md before adding one.
 # funnel_ports: ["8443"]
 
+# Own MagicDNS names through Tailscale Services (beta). Needs a tagged machine
+# and services created in the admin console; see README.
+# services:
+#   "5173": web     # also at https://web.<tailnet>.ts.net/
+
 # Container ports, read from the Docker Engine API. Left out, Docker is used
 # when its socket exists. A container labelled ts-autoserve.skip=true is never
 # published. See README for which ports count.

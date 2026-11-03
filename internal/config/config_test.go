@@ -196,3 +196,32 @@ func TestFunnelPorts(t *testing.T) {
 		}
 	}
 }
+
+func TestServices(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	load := func(body string) (Config, error) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return Load(path)
+	}
+	cfg, err := load("services:\n  \"5173\": web\n  \"3000\": svc:api\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Service[5173] != "svc:web" || cfg.Service[3000] != "svc:api" || len(cfg.Service) != 2 {
+		t.Fatalf("services = %v", cfg.Service)
+	}
+	for body, want := range map[string]string{
+		"services:\n  \"web\": web\n":                               "not a port",
+		"services:\n  \"5173\": Not_A_Label\n":                      "not a valid DNS label",
+		"services:\n  \"5173\": web\n  \"5174\": svc:web\n":         "given to both 5173 and 5174",
+		"services:\n  \"5432\": db\n":                               "also in exclude_ports",
+		"funnel_ports: [\"8443\"]\nservices:\n  \"8443\": public\n": "also in funnel_ports",
+	} {
+		if _, err := load(body); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: err %v, want one containing %q", body, err, want)
+		}
+	}
+}

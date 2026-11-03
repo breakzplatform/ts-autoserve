@@ -103,3 +103,10 @@ func TestDefaultUpTextWarnsWhenPublic(t *testing.T) {
 		t.Fatalf("text = %q, want no public warning on a tailnet-only port", ev.Text)
 	}
 }
+
+func TestDefaultUpTextListsTheServiceURL(t *testing.T) {
+	ev := Event{Kind: "up", Port: 5173, URL: "https://node.example.ts.net:5173/", ServiceURL: "https://web.example.ts.net/", Proc: "node"}
+	if !(*Messages)(nil).Render(&ev) || !strings.HasSuffix(ev.Text, "\nhttps://web.example.ts.net/") {
+		t.Fatalf("text = %q, want the service URL on its own line", ev.Text)
+	}
+}

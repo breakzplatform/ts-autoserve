@@ -391,6 +391,16 @@ func run(cfgPath, mode string, once, dryRun bool) error {
 	if err := checkFunnel(ctx, pub, cfg.Funnel, dryRun); err != nil {
 		return err
 	}
+	if len(cfg.Service) > 0 {
+		if err := pub.CheckServices(ctx); err != nil {
+			return fmt.Errorf("%w (the services block in the config asks for it)", err)
+		}
+		pub.Services = cfg.Service
+		for port, svc := range cfg.Service {
+			slog.Info("port gets a service name once published; the service must exist in the admin console and this node be approved to host it",
+				"port", port, "service", svc)
+		}
+	}
 
 	d := daemon.New(cfg, sources(ctx, cfg.Docker), pub, notifiers)
 	d.Messages = messages

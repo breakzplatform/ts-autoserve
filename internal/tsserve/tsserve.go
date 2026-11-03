@@ -9,11 +9,13 @@ package tsserve
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/breakzplatform/ts-autoserve/internal/status"
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
+	"tailscale.com/tailcfg"
 )
 
 // Client publishes and withdraws HTTPS proxies for local ports.
@@ -22,9 +24,14 @@ type Client struct {
 	// other port it publishes is made tailnet-only, even one a previous run
 	// had made public.
 	Funnel map[int]bool
+	// Services gives a port its own name: Publish also serves it as that
+	// Tailscale Service, at https://<name>.<tailnet>.ts.net/, and advertises
+	// the service; Withdraw takes both back.
+	Services map[int]tailcfg.ServiceName
 
-	lc     local.Client
-	dnsSuf string // cached MagicDNS name, e.g. "laptop.example-tailnet.ts.net"
+	lc      local.Client
+	dnsSuf  string // cached MagicDNS name, e.g. "laptop.example-tailnet.ts.net"
+	tailnet string // cached MagicDNS suffix, e.g. "example-tailnet.ts.net"
 }
 
 // New returns a client bound to the local tailscaled.
@@ -43,7 +50,44 @@ func (c *Client) DNSName(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("this node has no MagicDNS name yet")
 	}
 	c.dnsSuf = strings.TrimSuffix(st.Self.DNSName, ".")
+	if st.CurrentTailnet != nil {
+		c.tailnet = strings.TrimSuffix(st.CurrentTailnet.MagicDNSSuffix, ".")
+	}
+	if c.tailnet == "" {
+		_, c.tailnet, _ = strings.Cut(c.dnsSuf, ".") // laptop.<suffix>
+	}
 	return c.dnsSuf, nil
+}
+
+// serviceHost is the name a service answers to, e.g. "web.example-tailnet.ts.net".
+func (c *Client) serviceHost(svc tailcfg.ServiceName) string {
+	return svc.WithoutPrefix() + "." + c.tailnet
+}
+
+// ServiceURL is where a port given a service can also be reached.
+func (c *Client) ServiceURL(ctx context.Context, port int) (string, bool) {
+	svc, ok := c.Services[port]
+	if !ok {
+		return "", false
+	}
+	if _, err := c.DNSName(ctx); err != nil {
+		return "", false
+	}
+	return fmt.Sprintf("https://%s/", c.serviceHost(svc)), true
+}
+
+// CheckServices reports why this node cannot host Tailscale Services, if it
+// cannot. Tailscale only lets tagged nodes be service hosts; a laptop logged
+// in as a person is not one until it is given a tag.
+func (c *Client) CheckServices(ctx context.Context) error {
+	st, err := c.lc.Status(ctx)
+	if err != nil {
+		return fmt.Errorf("tailscale status: %w", err)
+	}
+	if st.Self == nil || st.Self.Tags == nil || st.Self.Tags.Len() == 0 {
+		return fmt.Errorf("Tailscale Services need this machine to be a tagged node, and it is not (see https://tailscale.com/kb/1552/tailscale-services)")
+	}
+	return nil
 }
 
 // URL is where a published port can be reached from the tailnet.
@@ -61,7 +105,7 @@ func (c *Client) URL(ctx context.Context, port int) (string, error) {
 // at once is one round trip to tailscaled and one node update on the tailnet,
 // not five, and nothing the user changes in between can be clobbered halfway.
 func (c *Client) Publish(ctx context.Context, ports []int) error {
-	return c.mutate(ctx, ports, func(sc *ipn.ServeConfig, hp ipn.HostPort, port int) {
+	err := c.mutate(ctx, ports, func(sc *ipn.ServeConfig, hp ipn.HostPort, port int) {
 		if sc.TCP == nil {
 			sc.TCP = map[uint16]*ipn.TCPPortHandler{}
 		}
@@ -82,7 +126,67 @@ func (c *Client) Publish(ctx context.Context, ports []int) error {
 		} else {
 			delete(sc.AllowFunnel, hp)
 		}
+		if svc, ok := c.Services[port]; ok {
+			if sc.Services == nil {
+				sc.Services = map[tailcfg.ServiceName]*ipn.ServiceConfig{}
+			}
+			sc.Services[svc] = &ipn.ServiceConfig{
+				TCP: map[uint16]*ipn.TCPPortHandler{443: {HTTPS: true}},
+				Web: map[ipn.HostPort]*ipn.WebServerConfig{
+					ipn.HostPort(c.serviceHost(svc) + ":443"): {Handlers: map[string]*ipn.HTTPHandler{
+						"/": {Proxy: fmt.Sprintf("http://127.0.0.1:%d", port)},
+					}},
+				},
+			}
+		}
 	})
+	if err != nil {
+		return err
+	}
+	return c.advertise(ctx, c.servicesOf(ports), nil)
+}
+
+func (c *Client) servicesOf(ports []int) []tailcfg.ServiceName {
+	var out []tailcfg.ServiceName
+	for _, port := range ports {
+		if svc, ok := c.Services[port]; ok {
+			out = append(out, svc)
+		}
+	}
+	return out
+}
+
+// advertise adds and removes services in the node's AdvertiseServices pref,
+// which is what tells the tailnet this node is serving them. Services it is
+// not asked about, including ones the user advertises by hand, stay as they
+// are.
+func (c *Client) advertise(ctx context.Context, add, remove []tailcfg.ServiceName) error {
+	if len(add) == 0 && len(remove) == 0 {
+		return nil
+	}
+	prefs, err := c.lc.GetPrefs(ctx)
+	if err != nil {
+		return fmt.Errorf("get prefs: %w", err)
+	}
+	want := slices.Clone(prefs.AdvertiseServices)
+	for _, svc := range add {
+		if !slices.Contains(want, svc.String()) {
+			want = append(want, svc.String())
+		}
+	}
+	want = slices.DeleteFunc(want, func(s string) bool {
+		return slices.Contains(remove, tailcfg.ServiceName(s))
+	})
+	if slices.Equal(want, prefs.AdvertiseServices) {
+		return nil
+	}
+	if _, err := c.lc.EditPrefs(ctx, &ipn.MaskedPrefs{
+		AdvertiseServicesSet: true,
+		Prefs:                ipn.Prefs{AdvertiseServices: want},
+	}); err != nil {
+		return fmt.Errorf("advertise services: %w", err)
+	}
+	return nil
 }
 
 // CheckFunnel reports why Funnel cannot serve these ports, if it cannot:
@@ -108,11 +212,18 @@ func (c *Client) CheckFunnel(ctx context.Context, ports []int) error {
 // Withdraw removes the mappings for these ports, leaving the rest of the
 // config alone.
 func (c *Client) Withdraw(ctx context.Context, ports []int) error {
-	return c.mutate(ctx, ports, func(sc *ipn.ServeConfig, hp ipn.HostPort, port int) {
+	err := c.mutate(ctx, ports, func(sc *ipn.ServeConfig, hp ipn.HostPort, port int) {
 		delete(sc.TCP, uint16(port))
 		delete(sc.Web, hp)
 		delete(sc.AllowFunnel, hp)
+		if svc, ok := c.Services[port]; ok {
+			delete(sc.Services, svc)
+		}
 	})
+	if err != nil {
+		return err
+	}
+	return c.advertise(ctx, nil, c.servicesOf(ports))
 }
 
 // Published reports the ports this node currently serves over HTTPS.
@@ -162,6 +273,9 @@ func (c *Client) mutate(ctx context.Context, ports []int, fn func(*ipn.ServeConf
 	if len(sc.AllowFunnel) == 0 {
 		sc.AllowFunnel = nil
 	}
+	if len(sc.Services) == 0 {
+		sc.Services = nil
+	}
 	if err := c.lc.SetServeConfig(ctx, sc); err != nil {
 		return fmt.Errorf("set serve config: %w", err)
 	}
@@ -183,6 +297,24 @@ func (c *Client) Serving(ctx context.Context) ([]status.Published, error) {
 	if sc == nil {
 		return out, nil
 	}
+	// A service serving the same proxy target as a node port is that port's
+	// own name, whoever set it up.
+	serviceURL := map[string]string{}
+	for _, svc := range sc.Services {
+		if svc == nil {
+			continue
+		}
+		for hp, web := range svc.Web {
+			if root := web.Handlers["/"]; root != nil && root.Proxy != "" {
+				host, port, _ := strings.Cut(string(hp), ":")
+				u := "https://" + host + "/"
+				if port != "443" {
+					u = "https://" + string(hp) + "/"
+				}
+				serviceURL[root.Proxy] = u
+			}
+		}
+	}
 	for port, h := range sc.TCP {
 		if h == nil || !h.HTTPS {
 			continue
@@ -192,6 +324,7 @@ func (c *Client) Serving(ctx context.Context) ([]status.Published, error) {
 		if web := sc.Web[hp]; web != nil {
 			if root := web.Handlers["/"]; root != nil {
 				p.Proxy = root.Proxy
+				p.ServiceURL = serviceURL[root.Proxy]
 			}
 		}
 		out = append(out, p)

@@ -31,7 +31,9 @@ type Event struct {
 	Source string `json:"source,omitempty"`
 	Ports  []int  `json:"ports,omitempty"`  // "start": everything already served
 	Public bool   `json:"public,omitempty"` // open to the internet through Funnel
-	Text   string `json:"text"`
+	// ServiceURL is the port's own name, when it is also a Tailscale Service.
+	ServiceURL string `json:"service_url,omitempty"`
+	Text       string `json:"text"`
 }
 
 // Label names the process behind an event, for message templates.

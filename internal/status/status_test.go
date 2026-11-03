@@ -11,7 +11,7 @@ func sample() Report {
 	return Build("laptop.example-tailnet.ts.net",
 		[]Published{
 			{Port: 8080, Proxy: "http://127.0.0.1:8080"},
-			{Port: 3000, Proxy: "http://127.0.0.1:3000"},
+			{Port: 3000, Proxy: "http://127.0.0.1:3000", ServiceURL: "https://web.example-tailnet.ts.net/"},
 			{Port: 443, Proxy: "http://localhost:5173", Funnel: true},
 			{Port: 8000, Proxy: "http://127.0.0.1:8000"},
 		},
@@ -128,7 +128,7 @@ func TestJSONShape(t *testing.T) {
 	eps := got["endpoints"].([]any)
 	ep := eps[1].(map[string]any) // port 3000
 	// The v1 keys first shipped, plus process and source, added without a bump.
-	for _, key := range []string{"port", "url", "proxy", "managed", "funnel", "process", "source"} {
+	for _, key := range []string{"port", "url", "proxy", "managed", "funnel", "service_url", "process", "source"} {
 		if _, ok := ep[key]; !ok {
 			t.Errorf("missing endpoint key %q", key)
 		}
@@ -141,6 +141,9 @@ func TestJSONShape(t *testing.T) {
 	// from a listener whose owner the OS would not name.
 	if ep["funnel"] != false || eps[0].(map[string]any)["funnel"] != true {
 		t.Errorf("funnel: 3000 %v, 443 %v; want false and true", ep["funnel"], eps[0].(map[string]any)["funnel"])
+	}
+	if ep["service_url"] != "https://web.example-tailnet.ts.net/" || eps[3].(map[string]any)["service_url"] != "" {
+		t.Errorf("service_url: 3000 %v, 8080 %v", ep["service_url"], eps[3].(map[string]any)["service_url"])
 	}
 	if ep["source"] != "host" {
 		t.Errorf("source = %v, want host", ep["source"])
@@ -206,7 +209,7 @@ func TestWriteText(t *testing.T) {
 		"node: laptop.example-tailnet.ts.net\n",
 		"service: running (pid 42)\n",
 		"  https://laptop.example-tailnet.ts.net:443/   ->  localhost:5173  (manual, public)  vite (pid 913)\n",
-		"  https://laptop.example-tailnet.ts.net:3000/  ->  127.0.0.1:3000  (ts-autoserve)    node (pid 812)\n",
+		"  https://laptop.example-tailnet.ts.net:3000/  ->  127.0.0.1:3000  (ts-autoserve)    node (pid 812), also https://web.example-tailnet.ts.net/\n",
 		"  https://laptop.example-tailnet.ts.net:8000/  ->  127.0.0.1:8000  (ts-autoserve)    container api\n",
 		"  https://laptop.example-tailnet.ts.net:8080/  ->  127.0.0.1:8080  (manual)          not listening\n",
 	} {

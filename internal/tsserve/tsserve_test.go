@@ -18,6 +18,7 @@ import (
 
 	"github.com/breakzplatform/ts-autoserve/internal/status"
 	"tailscale.com/ipn"
+	"tailscale.com/tailcfg"
 )
 
 const node = "laptop.example-tailnet.ts.net"
@@ -29,6 +30,9 @@ type fakeAPI struct {
 	mu       sync.Mutex
 	dnsName  string   // as tailscaled reports it, with the trailing dot
 	caps     []string // node capabilities in the status, as the tailnet policy grants them
+	tags     []string // the node's ACL tags; a service host needs one
+	adverts  []string // the AdvertiseServices pref
+	edits    int      // prefs writes
 	serve    []byte   // the serve config JSON, as last written
 	deny     bool     // answer every serve-config call with 403
 	statuses int      // status calls served
@@ -58,7 +62,30 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			self["CapMap"] = capMap
 		}
-		json.NewEncoder(w).Encode(map[string]any{"BackendState": "Running", "Self": self})
+		if len(f.tags) > 0 {
+			self["Tags"] = f.tags
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"BackendState":   "Running",
+			"Self":           self,
+			"CurrentTailnet": map[string]any{"MagicDNSSuffix": "example-tailnet.ts.net"},
+		})
+	case "/localapi/v0/prefs":
+		switch r.Method {
+		case http.MethodGet:
+			json.NewEncoder(w).Encode(ipn.Prefs{AdvertiseServices: f.adverts})
+		case http.MethodPatch:
+			var mp ipn.MaskedPrefs
+			if err := json.NewDecoder(r.Body).Decode(&mp); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if mp.AdvertiseServicesSet {
+				f.adverts = mp.AdvertiseServices
+			}
+			f.edits++
+			json.NewEncoder(w).Encode(ipn.Prefs{AdvertiseServices: f.adverts})
+		}
 	case "/localapi/v0/serve-config":
 		if f.deny {
 			http.Error(w, "serve config denied", http.StatusForbidden)
@@ -446,5 +473,115 @@ func TestCheckFunnel(t *testing.T) {
 				t.Fatalf("CheckFunnel: %v, want an error containing %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestPublishServesAndAdvertisesTheService(t *testing.T) {
+	c, f := newClient(t)
+	f.adverts = []string{"svc:by-hand"} // advertised by the user; left alone
+	c.Services = map[int]tailcfg.ServiceName{5173: "svc:web"}
+	ctx := context.Background()
+	if err := c.Publish(ctx, []int{3000, 5173}); err != nil {
+		t.Fatal(err)
+	}
+	sc := f.config(t)
+	svc := sc.Services["svc:web"]
+	if svc == nil || len(sc.Services) != 1 {
+		t.Fatalf("services = %v, want svc:web only", sc.Services)
+	}
+	if h := svc.TCP[443]; h == nil || !h.HTTPS {
+		t.Errorf("svc:web TCP = %v, want HTTPS on 443", svc.TCP)
+	}
+	web := svc.Web["web.example-tailnet.ts.net:443"]
+	if web == nil || web.Handlers["/"].Proxy != "http://127.0.0.1:5173" {
+		t.Errorf("svc:web web = %v, want a proxy to 127.0.0.1:5173", svc.Web)
+	}
+	// The node's own name and port still serve it too.
+	if sc.TCP[5173] == nil || sc.Web[hp("5173")] == nil {
+		t.Error("5173 is no longer served on the node's name")
+	}
+	if !reflect.DeepEqual(f.adverts, []string{"svc:by-hand", "svc:web"}) {
+		t.Errorf("advertised %v, want the user's service kept and svc:web added", f.adverts)
+	}
+	if u, ok := c.ServiceURL(ctx, 5173); !ok || u != "https://web.example-tailnet.ts.net/" {
+		t.Errorf("ServiceURL = %q, %v", u, ok)
+	}
+	if _, ok := c.ServiceURL(ctx, 3000); ok {
+		t.Error("3000 has no service, but ServiceURL gave one")
+	}
+
+	// Published again (a restart re-adopting it): nothing new to advertise.
+	edits := f.edits
+	if err := c.Publish(ctx, []int{5173}); err != nil {
+		t.Fatal(err)
+	}
+	if f.edits != edits {
+		t.Errorf("prefs written again for a service already advertised")
+	}
+}
+
+func TestWithdrawRemovesTheService(t *testing.T) {
+	c, f := newClient(t)
+	f.adverts = []string{"svc:by-hand"}
+	c.Services = map[int]tailcfg.ServiceName{5173: "svc:web"}
+	ctx := context.Background()
+	if err := c.Publish(ctx, []int{5173}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Withdraw(ctx, []int{5173}); err != nil {
+		t.Fatal(err)
+	}
+	if sc := f.config(t); sc.Services != nil || sc.TCP != nil {
+		t.Fatalf("after withdraw: %+v, want a clean config", sc)
+	}
+	if !reflect.DeepEqual(f.adverts, []string{"svc:by-hand"}) {
+		t.Errorf("advertised %v, want only the user's own service left", f.adverts)
+	}
+}
+
+func TestNoServicesMeansNoPrefsWrites(t *testing.T) {
+	c, f := newClient(t)
+	ctx := context.Background()
+	if err := c.Publish(ctx, []int{3000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Withdraw(ctx, []int{3000}); err != nil {
+		t.Fatal(err)
+	}
+	if f.edits != 0 {
+		t.Errorf("%d prefs writes without any service configured", f.edits)
+	}
+}
+
+func TestCheckServicesNeedsATaggedNode(t *testing.T) {
+	c, f := newClient(t)
+	if err := c.CheckServices(context.Background()); err == nil || !strings.Contains(err.Error(), "tagged node") {
+		t.Fatalf("untagged: %v, want an error about tags", err)
+	}
+	f.tags = []string{"tag:dev"}
+	if err := c.CheckServices(context.Background()); err != nil {
+		t.Fatalf("tagged: %v", err)
+	}
+}
+
+func TestServingReportsTheServiceURL(t *testing.T) {
+	c, _ := newClient(t)
+	c.Services = map[int]tailcfg.ServiceName{5173: "svc:web"}
+	ctx := context.Background()
+	if err := c.Publish(ctx, []int{3000, 5173}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.Serving(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range got {
+		want := ""
+		if p.Port == 5173 {
+			want = "https://web.example-tailnet.ts.net/"
+		}
+		if p.ServiceURL != want {
+			t.Errorf("port %d: service URL %q, want %q", p.Port, p.ServiceURL, want)
+		}
 	}
 }

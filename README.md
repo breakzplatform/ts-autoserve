@@ -156,6 +156,41 @@ The rules are strict on purpose:
 - **Off when you take it out.** Remove a port from the list and restart: a
   mapping the daemon re-adopts is written again, tailnet-only.
 
+### A name of its own (Tailscale Services, beta)
+
+A port normally shares the machine's name and differs only by number.
+[Tailscale Services](https://tailscale.com/kb/1552/tailscale-services) give a
+service its own MagicDNS name and address. Map a port to one in `services`:
+
+```yaml
+services:
+  "5173": web     # also at https://web.<tailnet>.ts.net/
+```
+
+When something listens on 5173 and passes the usual tests, it's published at
+`https://<machine>.<tailnet>.ts.net:5173/` as always, and also as the service
+`svc:web` on port 443 of `https://web.<tailnet>.ts.net/`. The daemon advertises
+the service while the port is up and stops advertising it when the port goes
+away. The notification and `status` show both URLs.
+
+Whether this is worth it depends on your tailnet. What Services ask for:
+
+- **A tagged machine.** Tailscale lets only tagged nodes host services. A
+  laptop logged in as you isn't one; tagging it changes who owns it in the
+  tailnet. The daemon checks this at startup and refuses to start with a
+  `services` block on an untagged machine.
+- **Services defined beforehand.** A service is created in the admin console
+  (or through the API), and an admin approves each host, unless the policy's
+  `autoApprovers` does it. A machine can't create one through its local API, so
+  names can't be made up as servers appear. That's why `services` maps ports
+  you choose to names you created, rather than naming every port by itself.
+- **Port 443 on the service.** The service answers at its own name with no port
+  number; each name serves one dev server.
+
+Without those, keep the default: the machine's name plus the port. A service
+can't also be a Funnel port. Only the services named in the config are
+advertised or withdrawn; ones you advertise yourself are left as they are.
+
 ### Waiting for the server to answer
 
 Many dev servers bind their port first and answer later, once the first build
@@ -296,6 +331,7 @@ ready_timeout: 2s    # a new port must answer HTTP within this to be published; 
 ready_max_wait: 1m   # publish a port that never answers after this long; 0 waits forever
 
 funnel_ports: []     # public internet, unauthenticated; only 443, 8443, 10000 (see above)
+services: {}         # "5173": web serves it at https://web.<tailnet>.ts.net/ too (see above)
 
 docker:
   enabled: true      # leave out to use Docker when its socket exists; false never looks
@@ -336,7 +372,8 @@ The webhook receives one JSON object per event:
 {"kind":"up","port":5173,"url":"https://laptop.example-tailnet.ts.net:5173/","proc":"node","source":"host","text":"node up on port 5173\nhttps://..."}
 ```
 
-On a Funnel port it also carries `"public": true`.
+On a Funnel port it also carries `"public": true`, and on a port with a
+service, `"service_url"`.
 
 ### Tokens and the service
 
@@ -366,7 +403,8 @@ notify:
 ```
 
 A template sees `.Kind` (`up`, `down`, `start`), `.Port`, `.URL`, `.Proc`,
-`.Source` (`host` or `docker`), `.Public` (true on a Funnel port), `.Ports` (on
+`.Source` (`host` or `docker`), `.Public` (true on a Funnel port), `.ServiceURL`
+(the port's service name, when it has one), `.Ports` (on
 `start`, every port already served) and `.Label` (the process or container name,
 or "a local server"). The built-in `up` text adds a warning line when `.Public`
 is true; a template of your own should too. `join` lists ports as `3000, 5173`.
@@ -425,7 +463,7 @@ service: running (active)
 published:
   https://laptop.example-tailnet.ts.net:3000/  ->  127.0.0.1:3000  (ts-autoserve)  node (pid 812)
   https://laptop.example-tailnet.ts.net:5173/  ->  127.0.0.1:5173  (ts-autoserve)  node (pid 913)
-  https://laptop.example-tailnet.ts.net:8080/  ->  127.0.0.1:8080  (ts-autoserve)  container api
+  https://laptop.example-tailnet.ts.net:8080/  ->  127.0.0.1:8080  (ts-autoserve)  container api, also https://api.example-tailnet.ts.net/
   https://laptop.example-tailnet.ts.net:8443/  ->  127.0.0.1:9000  (manual)        not listening
 ```
 
@@ -449,6 +487,7 @@ listens there right now.
       "proxy": "http://127.0.0.1:3000",
       "managed": true,
       "funnel": false,
+      "service_url": "",
       "process": {"pid": 812, "name": "node"},
       "source": "host"
     },
@@ -458,6 +497,7 @@ listens there right now.
       "proxy": "http://127.0.0.1:8080",
       "managed": true,
       "funnel": false,
+      "service_url": "https://api.example-tailnet.ts.net/",
       "process": {"pid": 0, "name": "api"},
       "source": "docker"
     },
@@ -467,6 +507,7 @@ listens there right now.
       "proxy": "http://127.0.0.1:9000",
       "managed": false,
       "funnel": false,
+      "service_url": "",
       "process": null,
       "source": ""
     }
@@ -490,6 +531,7 @@ listens there right now.
 | `endpoints[].proxy` | string | Where the port forwards to, such as `http://127.0.0.1:3000`. Empty when the mapping is not a reverse proxy (static text or files). |
 | `endpoints[].managed` | boolean | `true` if ts-autoserve published the port, `false` for a mapping set up by hand. |
 | `endpoints[].funnel` | boolean | `true` when the port is also open to the public internet through Funnel. Added in 0.3.0. |
+| `endpoints[].service_url` | string | The port's own name, such as `https://web.<tailnet>.ts.net/`, when a Tailscale Service serves the same local target. Empty otherwise. Added in 0.3.0. |
 | `endpoints[].process` | object or null | The process listening on the local port in `proxy`. `null` when nothing local listens there, or when `proxy` is not a loopback address. Added in 0.2.0. |
 | `endpoints[].process.pid` | number | Its process ID, `0` when the OS won't say (on Linux, only processes of the user running `status` are named) and for a container. |
 | `endpoints[].process.name` | string | Its command name as `lsof` or `ss` reports it, or the container's name; empty when unknown. |
@@ -546,10 +588,8 @@ aren't worth naming.
 - **v0.3 (unreleased):** Docker containers with published ports, discovered
   through the Docker API and mapped the same way. That means one host with one
   port per service, not one tailnet device per container. A port goes up only
-  once its server answers, Linux machines without `ss` read `/proc`, and Funnel
-  can be turned on port by port.
-- **v0.4:** Tailscale Services, so a service can get its own MagicDNS name
-  instead of sharing the node's.
+  once its server answers, Linux machines without `ss` read `/proc`, Funnel can
+  be turned on port by port, and a port can have a Tailscale Service name.
 
 ## Security
 

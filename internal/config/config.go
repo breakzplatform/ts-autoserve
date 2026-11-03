@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+	"tailscale.com/tailcfg"
 
 	"github.com/breakzplatform/ts-autoserve/internal/portset"
 )
@@ -63,8 +64,13 @@ type Config struct {
 	// FunnelPorts are published on the public internet through Funnel, not
 	// only on the tailnet. Listed one by one, never implied by a mode, and
 	// only 443, 8443 and 10000, the ports Funnel serves.
-	FunnelPorts  []string `yaml:"funnel_ports"`
-	AgentPattern string   `yaml:"agent_pattern"` // process names that count as coding agents
+	FunnelPorts []string `yaml:"funnel_ports"`
+	// Services gives a port its own MagicDNS name through a Tailscale Service
+	// (beta), as well as the node's name and port: "5173": "web" serves it at
+	// https://web.<tailnet>.ts.net/. The service has to exist in the admin
+	// console and this node has to be tagged, and approved to host it.
+	Services     map[string]string `yaml:"services"`
+	AgentPattern string            `yaml:"agent_pattern"` // process names that count as coding agents
 	// AgentEphemeralFrom is the first port treated as ephemeral in agent mode.
 	// An agent's own RPC sockets land in this range; a dev server it starts does
 	// not. 0 turns the check off. Ports in dev_ports are published anyway.
@@ -81,11 +87,12 @@ type Config struct {
 	Docker       Docker    `yaml:"docker"`
 	Notify       Notify    `yaml:"notify"`
 
-	Dev     portset.Set    `yaml:"-"`
-	Exclude portset.Set    `yaml:"-"`
-	Range   portset.Set    `yaml:"-"`
-	Funnel  map[int]bool   `yaml:"-"`
-	Agent   *regexp.Regexp `yaml:"-"`
+	Dev     portset.Set                 `yaml:"-"`
+	Exclude portset.Set                 `yaml:"-"`
+	Range   portset.Set                 `yaml:"-"`
+	Funnel  map[int]bool                `yaml:"-"`
+	Service map[int]tailcfg.ServiceName `yaml:"-"` // port -> "svc:name"
+	Agent   *regexp.Regexp              `yaml:"-"`
 }
 
 // Docker configures the container source.
@@ -269,6 +276,7 @@ func merge(base, file Config) Config {
 		base.PortRange = file.PortRange
 	}
 	base.FunnelPorts = file.FunnelPorts
+	base.Services = file.Services
 	if file.AgentPattern != "" {
 		base.AgentPattern = file.AgentPattern
 	}
@@ -299,6 +307,9 @@ func compile(cfg Config) (Config, error) {
 		return cfg, fmt.Errorf("port_range: %w", err)
 	}
 	if cfg.Funnel, err = funnelPorts(cfg.FunnelPorts, cfg.Exclude); err != nil {
+		return cfg, err
+	}
+	if cfg.Service, err = services(cfg.Services, cfg.Exclude, cfg.Funnel); err != nil {
 		return cfg, err
 	}
 	if cfg.AgentPattern != "" {
@@ -343,6 +354,38 @@ func funnelPorts(entries []string, exclude portset.Set) (map[int]bool, error) {
 			return nil, fmt.Errorf("funnel_ports: %d is also in exclude_ports; remove it from one of them", port)
 		}
 		out[port] = true
+	}
+	return out, nil
+}
+
+// services checks the services map: one port, one valid service name, each
+// name used once.
+func services(entries map[string]string, exclude portset.Set, funnel map[int]bool) (map[int]tailcfg.ServiceName, error) {
+	out := map[int]tailcfg.ServiceName{}
+	byName := map[tailcfg.ServiceName]int{}
+	for key, name := range entries {
+		port, err := strconv.Atoi(strings.TrimSpace(key))
+		if err != nil || port < 1 || port > 65535 {
+			return nil, fmt.Errorf("services: %q is not a port", key)
+		}
+		svc := tailcfg.ServiceName(strings.TrimSpace(name))
+		if !strings.HasPrefix(string(svc), "svc:") {
+			svc = "svc:" + svc
+		}
+		if err := svc.Validate(); err != nil {
+			return nil, fmt.Errorf("services: port %d: %w", port, err)
+		}
+		if other, dup := byName[svc]; dup {
+			return nil, fmt.Errorf("services: %s is given to both %d and %d", svc, min(port, other), max(port, other))
+		}
+		if exclude.Has(port) {
+			return nil, fmt.Errorf("services: %d is also in exclude_ports; remove it from one of them", port)
+		}
+		if funnel[port] {
+			return nil, fmt.Errorf("services: %d is also in funnel_ports; a service is tailnet-only here, so pick one", port)
+		}
+		byName[svc] = port
+		out[port] = svc
 	}
 	return out, nil
 }
