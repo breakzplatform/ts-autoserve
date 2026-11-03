@@ -27,12 +27,13 @@ const node = "laptop.example-tailnet.ts.net"
 // so a write based on a stale read is refused.
 type fakeAPI struct {
 	mu       sync.Mutex
-	dnsName  string // as tailscaled reports it, with the trailing dot
-	serve    []byte // the serve config JSON, as last written
-	deny     bool   // answer every serve-config call with 403
-	statuses int    // status calls served
-	gets     int    // serve-config reads served
-	sets     int    // serve-config writes accepted
+	dnsName  string   // as tailscaled reports it, with the trailing dot
+	caps     []string // node capabilities in the status, as the tailnet policy grants them
+	serve    []byte   // the serve config JSON, as last written
+	deny     bool     // answer every serve-config call with 403
+	statuses int      // status calls served
+	gets     int      // serve-config reads served
+	sets     int      // serve-config writes accepted
 }
 
 func etag(b []byte) string {
@@ -49,6 +50,13 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		self := map[string]any{}
 		if f.dnsName != "" {
 			self["DNSName"] = f.dnsName
+		}
+		if len(f.caps) > 0 {
+			capMap := map[string]any{}
+			for _, c := range f.caps {
+				capMap[c] = nil
+			}
+			self["CapMap"] = capMap
 		}
 		json.NewEncoder(w).Encode(map[string]any{"BackendState": "Running", "Self": self})
 	case "/localapi/v0/serve-config":
@@ -353,5 +361,90 @@ func TestPublishedAndServing(t *testing.T) {
 	}
 	if f.sets != 0 {
 		t.Errorf("reading wrote the serve config %d times", f.sets)
+	}
+}
+
+func TestPublishOpensOnlyFunnelPorts(t *testing.T) {
+	c, f := newClient(t)
+	c.Funnel = map[int]bool{8443: true}
+	if err := c.Publish(context.Background(), []int{3000, 8443}); err != nil {
+		t.Fatal(err)
+	}
+	sc := f.config(t)
+	if !sc.AllowFunnel[hp("8443")] || sc.AllowFunnel[hp("3000")] || len(sc.AllowFunnel) != 1 {
+		t.Fatalf("AllowFunnel = %v, want only 8443", sc.AllowFunnel)
+	}
+
+	// Taken out of funnel_ports: publishing again makes it tailnet-only.
+	c.Funnel = nil
+	if err := c.Publish(context.Background(), []int{8443}); err != nil {
+		t.Fatal(err)
+	}
+	if sc := f.config(t); sc.AllowFunnel != nil {
+		t.Fatalf("AllowFunnel = %v, want none once 8443 is no longer listed", sc.AllowFunnel)
+	}
+}
+
+func TestWithdrawClosesFunnel(t *testing.T) {
+	c, f := newClient(t)
+	c.Funnel = map[int]bool{8443: true}
+	ctx := context.Background()
+	if err := c.Publish(ctx, []int{8443}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Withdraw(ctx, []int{8443}); err != nil {
+		t.Fatal(err)
+	}
+	if sc := f.config(t); sc.AllowFunnel != nil || sc.TCP != nil {
+		t.Fatalf("after withdraw: %+v, want a clean config", sc)
+	}
+}
+
+func TestServingReportsFunnel(t *testing.T) {
+	c, _ := newClient(t)
+	c.Funnel = map[int]bool{443: true}
+	ctx := context.Background()
+	if err := c.Publish(ctx, []int{443, 3000}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.Serving(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range got {
+		if p.Funnel != (p.Port == 443) {
+			t.Errorf("port %d: funnel %v", p.Port, p.Funnel)
+		}
+	}
+}
+
+func TestCheckFunnel(t *testing.T) {
+	const (
+		https = "https"
+		attr  = "funnel"
+		ports = "https://tailscale.com/cap/funnel-ports?ports=443,8443"
+	)
+	for _, tc := range []struct {
+		name string
+		caps []string
+		port int
+		want string // part of the error, "" for none
+	}{
+		{"allowed", []string{https, attr, ports}, 8443, ""},
+		{"no https", []string{attr, ports}, 8443, "HTTPS must be enabled"},
+		{"no funnel attribute", []string{https, ports}, 8443, `"funnel" node attribute not set`},
+		{"port not in the policy", []string{https, attr, ports}, 10000, "port 10000 is not allowed for funnel"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, f := newClient(t)
+			f.caps = tc.caps
+			err := c.CheckFunnel(context.Background(), []int{tc.port})
+			switch {
+			case tc.want == "" && err != nil:
+				t.Fatalf("CheckFunnel: %v, want ok", err)
+			case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+				t.Fatalf("CheckFunnel: %v, want an error containing %q", err, tc.want)
+			}
+		})
 	}
 }

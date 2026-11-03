@@ -29,7 +29,8 @@ type Event struct {
 	URL    string `json:"url,omitempty"`
 	Proc   string `json:"proc,omitempty"`
 	Source string `json:"source,omitempty"`
-	Ports  []int  `json:"ports,omitempty"` // "start": everything already served
+	Ports  []int  `json:"ports,omitempty"`  // "start": everything already served
+	Public bool   `json:"public,omitempty"` // open to the internet through Funnel
 	Text   string `json:"text"`
 }
 

@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -164,6 +165,34 @@ func TestDockerBlock(t *testing.T) {
 		}
 		if got += " " + cfg.Docker.Socket; got != want {
 			t.Errorf("%q: got %q, want %q", body, got, want)
+		}
+	}
+}
+
+func TestFunnelPorts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	load := func(body string) (Config, error) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return Load(path)
+	}
+	cfg, err := load("mode: dev\n")
+	if err != nil || len(cfg.Funnel) != 0 {
+		t.Fatalf("default: funnel %v, err %v; want nothing public", cfg.Funnel, err)
+	}
+	cfg, err = load(`funnel_ports: ["8443", "10000"]` + "\n")
+	if err != nil || !cfg.Funnel[8443] || !cfg.Funnel[10000] || cfg.Funnel[443] {
+		t.Fatalf("funnel %v, err %v; want 8443 and 10000", cfg.Funnel, err)
+	}
+	for body, want := range map[string]string{
+		`funnel_ports: ["5173"]`:                              "only serves ports 443, 8443 and 10000, not 5173",
+		`funnel_ports: ["8000-9000"]`:                         "not a port",
+		"funnel_ports: [\"8443\"]\nexclude_ports: [\"8443\"]": "also in exclude_ports",
+	} {
+		if _, err := load(body + "\n"); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err %v, want one containing %q", body, err, want)
 		}
 	}
 }

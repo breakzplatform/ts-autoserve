@@ -40,6 +40,9 @@ type Endpoint struct {
 	// Managed is true when ts-autoserve published the port, false for a
 	// mapping set up by hand.
 	Managed bool `json:"managed"`
+	// Funnel is true when the port is open to the public internet through
+	// Funnel, not only to the tailnet.
+	Funnel bool `json:"funnel"`
 	// Process is what listens on the local port the mapping forwards to. Nil
 	// when nothing local listens there: the server is stopped, or the mapping
 	// does not point at a loopback port.
@@ -76,8 +79,9 @@ type Service struct {
 
 // Published is a port served over HTTPS and where it forwards to.
 type Published struct {
-	Port  int
-	Proxy string
+	Port   int
+	Proxy  string
+	Funnel bool // also open to the public internet
 }
 
 // Build assembles a report. managed is the set of ports the daemon published;
@@ -91,6 +95,7 @@ func Build(node string, published []Published, managed map[int]bool, listening m
 			URL:     fmt.Sprintf("https://%s:%d/", node, p.Port),
 			Proxy:   p.Proxy,
 			Managed: managed[p.Port],
+			Funnel:  p.Funnel,
 		}
 		if target, ok := LocalTarget(p.Proxy); ok {
 			if l, ok := listening[target]; ok {
@@ -163,6 +168,9 @@ func WriteText(w io.Writer, r Report) {
 		origin := "manual"
 		if e.Managed {
 			origin = "ts-autoserve"
+		}
+		if e.Funnel {
+			origin += ", public"
 		}
 		target := e.Proxy
 		if target == "" {

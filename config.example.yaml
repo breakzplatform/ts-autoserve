@@ -47,6 +47,11 @@ agent_ephemeral_from: 49152
 ready_timeout: 2s
 ready_max_wait: 1m
 
+# Ports published on the PUBLIC INTERNET through Funnel, unauthenticated: anyone
+# with the URL reaches the server. One port per entry, and only 443, 8443 or
+# 10000, the ports Funnel serves. Read SECURITY.md before adding one.
+# funnel_ports: ["8443"]
+
 # Container ports, read from the Docker Engine API. Left out, Docker is used
 # when its socket exists. A container labelled ts-autoserve.skip=true is never
 # published. See README for which ports count.

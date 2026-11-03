@@ -6,6 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -57,7 +60,11 @@ type Config struct {
 	DevPorts     []string      `yaml:"dev_ports"`     // ports/ranges treated as dev servers
 	ExcludePorts []string      `yaml:"exclude_ports"` // never published, whatever the mode says
 	PortRange    []string      `yaml:"port_range"`    // bounds for mode "all"
-	AgentPattern string        `yaml:"agent_pattern"` // process names that count as coding agents
+	// FunnelPorts are published on the public internet through Funnel, not
+	// only on the tailnet. Listed one by one, never implied by a mode, and
+	// only 443, 8443 and 10000, the ports Funnel serves.
+	FunnelPorts  []string `yaml:"funnel_ports"`
+	AgentPattern string   `yaml:"agent_pattern"` // process names that count as coding agents
 	// AgentEphemeralFrom is the first port treated as ephemeral in agent mode.
 	// An agent's own RPC sockets land in this range; a dev server it starts does
 	// not. 0 turns the check off. Ports in dev_ports are published anyway.
@@ -77,6 +84,7 @@ type Config struct {
 	Dev     portset.Set    `yaml:"-"`
 	Exclude portset.Set    `yaml:"-"`
 	Range   portset.Set    `yaml:"-"`
+	Funnel  map[int]bool   `yaml:"-"`
 	Agent   *regexp.Regexp `yaml:"-"`
 }
 
@@ -260,6 +268,7 @@ func merge(base, file Config) Config {
 	if file.PortRange != nil {
 		base.PortRange = file.PortRange
 	}
+	base.FunnelPorts = file.FunnelPorts
 	if file.AgentPattern != "" {
 		base.AgentPattern = file.AgentPattern
 	}
@@ -289,6 +298,9 @@ func compile(cfg Config) (Config, error) {
 	if cfg.Range, err = portset.Parse(cfg.PortRange); err != nil {
 		return cfg, fmt.Errorf("port_range: %w", err)
 	}
+	if cfg.Funnel, err = funnelPorts(cfg.FunnelPorts, cfg.Exclude); err != nil {
+		return cfg, err
+	}
 	if cfg.AgentPattern != "" {
 		if cfg.Agent, err = regexp.Compile("(?i)" + cfg.AgentPattern); err != nil {
 			return cfg, fmt.Errorf("agent_pattern: %w", err)
@@ -309,6 +321,30 @@ func compile(cfg Config) (Config, error) {
 		cfg.Grace = 1
 	}
 	return cfg, nil
+}
+
+// FunnelAllowed are the only ports Funnel serves.
+var FunnelAllowed = []int{443, 8443, 10000}
+
+// funnelPorts checks funnel_ports. Each entry is one port: a range would make
+// it too easy to put more on the internet than intended, and Funnel only
+// serves three ports anyway.
+func funnelPorts(entries []string, exclude portset.Set) (map[int]bool, error) {
+	out := map[int]bool{}
+	for _, e := range entries {
+		port, err := strconv.Atoi(strings.TrimSpace(e))
+		if err != nil {
+			return nil, fmt.Errorf("funnel_ports: %q is not a port; list each public port on its own", e)
+		}
+		if !slices.Contains(FunnelAllowed, port) {
+			return nil, fmt.Errorf("funnel_ports: Funnel only serves ports 443, 8443 and 10000, not %d; run the server on one of those, or leave it on the tailnet only", port)
+		}
+		if exclude.Has(port) {
+			return nil, fmt.Errorf("funnel_ports: %d is also in exclude_ports; remove it from one of them", port)
+		}
+		out[port] = true
+	}
+	return out, nil
 }
 
 // ParseMode turns a mode written on the command line into a Mode.

@@ -10,8 +10,12 @@ Published ports are reachable by **every device and user in your tailnet**, and
 by anyone those users have shared a device with. Tailscale terminates TLS and
 applies your policy file; it does not add authentication to an app that has none.
 
-The daemon never uses Funnel, so nothing is exposed to the public internet unless
-you configure Funnel yourself.
+Nothing goes on the public internet unless you list its port in `funnel_ports`.
+No mode does it, a range can't do it, and the daemon refuses to start if the
+tailnet doesn't allow Funnel on a listed port. A Funnel port is reachable by
+anyone who has the URL, with no login: Tailscale adds TLS, not authentication.
+The daemon logs a warning for each one at startup, and its "up" notification
+says it is public.
 
 ## The main risks
 
@@ -89,8 +93,10 @@ readable only by you (`chmod 600`).
 - Do not run it on a machine that holds production credentials in a service
   that happens to listen on a dev port.
 - Prefer `token_env` for the Telegram token; `chmod 600` the config.
-- Do not add Funnel to a published port without understanding that it makes the
-  service public to the internet, unauthenticated.
+- Do not list a port in `funnel_ports` unless the server behind it is fine to
+  show to the whole internet, unauthenticated. A dev server with a debug page or
+  an admin route is not. Remove the port from the list when you are done: on the
+  next start, the daemon turns Funnel off for it.
 
 ## Reporting a vulnerability
 

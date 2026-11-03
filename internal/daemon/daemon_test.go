@@ -912,3 +912,60 @@ func TestWatcherWakesThePollBeforeTheTick(t *testing.T) {
 		t.Fatalf("publishes = %v, want 3000 published without waiting an hour", pub.publishes)
 	}
 }
+
+func TestFunnelPortIsPublishedWhateverTheModeAndMarkedPublic(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg.Mode = config.ModeAgent // would publish nothing from this source
+	cfg.Funnel = map[int]bool{8443: true}
+	src := &fakeSource{ports: []int{3000}}
+	pub := newFakePub()
+	rec := &recorder{}
+	d := New(cfg, []discover.Source{src}, pub, []notify.Notifier{rec})
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	src.ports = []int{3000, 8443}
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pub.published[3000] || !pub.published[8443] {
+		t.Fatalf("published %v, want only the Funnel port", pub.published)
+	}
+	last := rec.events[len(rec.events)-1]
+	if last.Kind != "up" || last.Port != 8443 || !last.Public {
+		t.Fatalf("event = %+v, want a public up event for 8443", last)
+	}
+}
+
+func TestExcludedOrSkippedPortIsNotPublishedEvenForFunnel(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Funnel = map[int]bool{8443: true}
+	d := New(cfg, nil, newFakePub(), nil)
+	if !d.wanted(discover.Listener{Port: 8443}) {
+		t.Fatal("funnel port not wanted")
+	}
+	if d.wanted(discover.Listener{Port: 8443, Skip: true}) {
+		t.Fatal("a container labelled ts-autoserve.skip=true was published for Funnel")
+	}
+}
+
+func TestReclaimRewritesReAdoptedMappings(t *testing.T) {
+	// The last run published 8443 publicly; funnel_ports no longer lists it.
+	// Re-adopting it writes it again, which is how it becomes tailnet-only.
+	ctx := context.Background()
+	pub := newFakePub()
+	pub.published[8443] = true
+	src := &fakeSource{ports: []int{8443}}
+	cfg := testConfig(t)
+	cfg.Mode = config.ModeAll
+	cfg.Range, _ = portset.Parse([]string{"8443"})
+	d := New(cfg, []discover.Source{src}, pub, nil)
+	d.Store = &fakeStore{ports: []int{8443}}
+	if err := d.reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pub.calls != 1 || len(pub.publishes) != 1 || pub.publishes[0] != 8443 {
+		t.Fatalf("publishes %v in %d calls, want 8443 rewritten once", pub.publishes, pub.calls)
+	}
+}

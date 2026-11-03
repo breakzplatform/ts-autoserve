@@ -18,6 +18,11 @@ import (
 
 // Client publishes and withdraws HTTPS proxies for local ports.
 type Client struct {
+	// Funnel lists the ports Publish opens to the public internet. Every
+	// other port it publishes is made tailnet-only, even one a previous run
+	// had made public.
+	Funnel map[int]bool
+
 	lc     local.Client
 	dnsSuf string // cached MagicDNS name, e.g. "laptop.example-tailnet.ts.net"
 }
@@ -69,7 +74,35 @@ func (c *Client) Publish(ctx context.Context, ports []int) error {
 				"/": {Proxy: fmt.Sprintf("http://127.0.0.1:%d", port)},
 			},
 		}
+		if c.Funnel[port] {
+			if sc.AllowFunnel == nil {
+				sc.AllowFunnel = map[ipn.HostPort]bool{}
+			}
+			sc.AllowFunnel[hp] = true
+		} else {
+			delete(sc.AllowFunnel, hp)
+		}
 	})
+}
+
+// CheckFunnel reports why Funnel cannot serve these ports, if it cannot:
+// HTTPS off for the tailnet, no "funnel" node attribute in the tailnet
+// policy, or a port the policy does not open. It is the check the tailscale
+// CLI makes before `tailscale funnel`.
+func (c *Client) CheckFunnel(ctx context.Context, ports []int) error {
+	st, err := c.lc.Status(ctx)
+	if err != nil {
+		return fmt.Errorf("tailscale status: %w", err)
+	}
+	if st.Self == nil {
+		return fmt.Errorf("tailscale status: no self node")
+	}
+	for _, port := range ports {
+		if err := ipn.CheckFunnelAccess(uint16(port), st.Self); err != nil {
+			return fmt.Errorf("funnel on port %d: %w", port, err)
+		}
+	}
+	return nil
 }
 
 // Withdraw removes the mappings for these ports, leaving the rest of the
@@ -154,8 +187,9 @@ func (c *Client) Serving(ctx context.Context) ([]status.Published, error) {
 		if h == nil || !h.HTTPS {
 			continue
 		}
-		p := status.Published{Port: int(port)}
-		if web := sc.Web[ipn.HostPort(fmt.Sprintf("%s:%d", host, port))]; web != nil {
+		hp := ipn.HostPort(fmt.Sprintf("%s:%d", host, port))
+		p := status.Published{Port: int(port), Funnel: sc.AllowFunnel[hp]}
+		if web := sc.Web[hp]; web != nil {
 			if root := web.Handlers["/"]; root != nil {
 				p.Proxy = root.Proxy
 			}

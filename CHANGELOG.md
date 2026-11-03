@@ -31,6 +31,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fails, listening ports are read from `/proc/net/tcp` and `/proc/net/tcp6`,
   and the process behind each from `/proc/<pid>/fd`. The daemon used to fail
   every poll there.
+- `funnel_ports`: Funnel, port by port. A port listed there is published on
+  the public internet as well as the tailnet. Only 443, 8443 and 10000 are
+  accepted, one per entry, with an error naming them otherwise; the daemon
+  checks at startup that the tailnet allows Funnel on each and refuses to start
+  if not; it logs a warning per port, the "up" notification says the URL is
+  public, and `status` shows `public` (`"funnel"` in `-json`). A mapping
+  re-adopted after the list changed is written again, so a port taken off the
+  list stops being public.
 - `-version`, the same as the `version` command.
 - `status` names where each process was found: `"source": "host"` or
   `"docker"` in `-json`, and `container <name>` in the text. The field is new,

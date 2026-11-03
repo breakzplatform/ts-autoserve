@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -298,6 +299,29 @@ func manageService(install bool, cfgPath, mode string) error {
 	return nil
 }
 
+// checkFunnel makes sure the ports in funnel_ports can go public, and says
+// loudly that they will. A Funnel port asked for in the config and refused by
+// the tailnet is an error at startup, not a surprise at the first publish.
+func checkFunnel(ctx context.Context, pub *tsserve.Client, funnel map[int]bool, dryRun bool) error {
+	if len(funnel) == 0 {
+		return nil
+	}
+	ports := make([]int, 0, len(funnel))
+	for port := range funnel {
+		ports = append(ports, port)
+	}
+	sort.Ints(ports)
+	if err := pub.CheckFunnel(ctx, ports); err != nil {
+		return fmt.Errorf("%w (funnel_ports in the config asks for it)", err)
+	}
+	pub.Funnel = funnel
+	for _, port := range ports {
+		slog.Warn("Funnel: this port is published on the PUBLIC INTERNET, with no authentication; anyone with the URL can reach the server behind it",
+			"port", port, "dry_run", dryRun)
+	}
+	return nil
+}
+
 // sources lists where listening services come from: Docker, when it is in
 // use, then the host. Docker goes first so that a port a container publishes
 // is named after the container, not after the proxy process Docker runs for
@@ -362,6 +386,10 @@ func run(cfgPath, mode string, once, dryRun bool) error {
 	host, err := pub.DNSName(ctx)
 	if err != nil {
 		return fmt.Errorf("%w (is tailscaled running, and does this user have serve permission? see README)", err)
+	}
+
+	if err := checkFunnel(ctx, pub, cfg.Funnel, dryRun); err != nil {
+		return err
 	}
 
 	d := daemon.New(cfg, sources(ctx, cfg.Docker), pub, notifiers)

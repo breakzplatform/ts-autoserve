@@ -184,6 +184,9 @@ func (d *Daemon) reclaim(ctx context.Context) error {
 		}
 		stale = append(stale, port)
 	}
+	if err := d.refresh(ctx); err != nil {
+		slog.Warn("cannot rewrite re-adopted mappings", "err", err)
+	}
 	sort.Ints(stale)
 	if len(stale) > 0 {
 		if d.DryRun {
@@ -198,6 +201,21 @@ func (d *Daemon) reclaim(ctx context.Context) error {
 	}
 	d.save()
 	return nil
+}
+
+// refresh writes the re-adopted mappings again, so whether each one is open
+// to the internet follows today's funnel_ports. A port taken out of the list
+// since the last run must not stay public until its server happens to stop.
+func (d *Daemon) refresh(ctx context.Context) error {
+	if len(d.owned) == 0 || d.DryRun {
+		return nil
+	}
+	ports := make([]int, 0, len(d.owned))
+	for port := range d.owned {
+		ports = append(ports, port)
+	}
+	sort.Ints(ports)
+	return d.Pub.Publish(ctx, ports)
 }
 
 func (d *Daemon) remembered() (map[int]bool, error) {
@@ -315,6 +333,7 @@ func (d *Daemon) publishNew(ctx context.Context, live map[int]discover.Listener)
 		if d.started {
 			d.notify(ctx, notify.Event{
 				Kind: "up", Port: port, URL: url, Proc: l.Proc, Source: l.Source,
+				Public: d.Cfg.Funnel[port],
 			})
 		}
 	}
@@ -488,6 +507,10 @@ func (d *Daemon) candidates(ctx context.Context) (map[int]discover.Listener, err
 func (d *Daemon) wanted(l discover.Listener) bool {
 	if l.Skip || d.Cfg.Exclude.Has(l.Port) {
 		return false
+	}
+	// A port listed for Funnel is asked for by name, whatever the mode.
+	if d.Cfg.Funnel[l.Port] {
+		return true
 	}
 	switch d.Cfg.Mode {
 	case config.ModeDev:
