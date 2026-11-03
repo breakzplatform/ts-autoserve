@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fails, listening ports are read from `/proc/net/tcp` and `/proc/net/tcp6`,
   and the process behind each from `/proc/<pid>/fd`. The daemon used to fail
   every poll there.
+- `-version`, the same as the `version` command.
 - `status` names where each process was found: `"source": "host"` or
   `"docker"` in `-json`, and `container <name>` in the text. The field is new,
   so the schema stays at version 1.

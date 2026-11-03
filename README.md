@@ -351,8 +351,12 @@ ts-autoserve service install      install and start it as a user service
 ts-autoserve service uninstall    stop the user service and remove it
 ts-autoserve service status       is the service installed and running?
 ts-autoserve status [-json]       published URLs and the process behind each
-ts-autoserve version              print version
+ts-autoserve version              print version (also -version)
 ```
+
+A release binary reports the tag it was built from, stamped in with
+`-ldflags "-X main.version=..."`. `go install ...@v0.3.0` reports the module
+version, and a build from a checkout reports `dev+<commit>`.
 
 With no command, it runs the daemon in the foreground, which is handy for
 watching it work before you hand it to the OS.
@@ -365,6 +369,7 @@ watching it work before you hand it to the OS.
 | `-dry-run` | report what would change, change nothing |
 | `-v` | debug logging |
 | `-json` | with `status`: print JSON instead of text |
+| `-version` | print the version and exit, like `version` |
 
 ### `status`
 

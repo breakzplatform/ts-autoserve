@@ -100,6 +100,7 @@ func main() {
 		dryRun  = fs.Bool("dry-run", false, "report what would be published, change nothing")
 		verbose = fs.Bool("v", false, "debug logging")
 		asJSON  = fs.Bool("json", false, "status: print JSON instead of text")
+		showVer = fs.Bool("version", false, "print version and exit")
 	)
 	if err := fs.Parse(args); err != nil {
 		os.Exit(2)
@@ -111,6 +112,9 @@ func main() {
 	}
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
 
+	if *showVer {
+		cmd = "version"
+	}
 	var err error
 	switch cmd {
 	case "":
@@ -146,7 +150,7 @@ Usage:
   ts-autoserve service uninstall    stop the user service and remove it
   ts-autoserve service status       is the service installed and running?
   ts-autoserve status [-json]       published URLs and the process behind each
-  ts-autoserve version              print version
+  ts-autoserve version              print version (also -version)
 
 Flags:
 `)
