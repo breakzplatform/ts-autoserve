@@ -180,9 +180,12 @@ func containerListeners(cs []container) []Listener {
 			}
 			l := Listener{Port: port, Proc: name, Label: name, Source: "docker", Skip: skip}
 			// The same port is listed once for IPv4 and once for IPv6. Two
-			// containers can only share it on different addresses; the one
-			// that may be published wins.
-			if prev, dup := seen[port]; dup && (!prev.Skip || l.Skip) {
+			// containers can only share it on different addresses, and which
+			// one Serve reaches is not worth guessing: an opt-out keeps the
+			// port off.
+			if prev, dup := seen[port]; dup {
+				prev.Skip = prev.Skip || l.Skip
+				seen[port] = prev
 				continue
 			}
 			seen[port] = l

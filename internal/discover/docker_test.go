@@ -211,16 +211,18 @@ func TestDockerSkipLabel(t *testing.T) {
 	}
 }
 
-func TestDockerPublishableBindWinsOverASkippedOne(t *testing.T) {
-	// Two containers on one port, on different loopback addresses.
-	cs := []container{
-		{Names: []string{"/quiet"}, State: "running", Labels: map[string]string{SkipLabel: "true"},
-			Ports: []containerPort{{IP: "127.0.0.1", PublicPort: 3000, Type: "tcp"}}},
-		{Names: []string{"/app"}, State: "running",
-			Ports: []containerPort{{IP: "::1", PublicPort: 3000, Type: "tcp"}}},
-	}
-	if got, want := dockerSummary(containerListeners(cs)), "3000:app"; got != want {
-		t.Errorf("got %s, want %s", got, want)
+func TestDockerSkipWinsWhenContainersShareAPort(t *testing.T) {
+	// Two containers on one port, on different loopback addresses. Serve reaches
+	// the one on 127.0.0.1, so a skipped one there must keep the port off.
+	quiet := container{Names: []string{"/quiet"}, State: "running", Labels: map[string]string{SkipLabel: "true"},
+		Ports: []containerPort{{IP: "127.0.0.1", PublicPort: 3000, Type: "tcp"}}}
+	app := container{Names: []string{"/app"}, State: "running",
+		Ports: []containerPort{{IP: "::1", PublicPort: 3000, Type: "tcp"}}}
+	for _, cs := range [][]container{{quiet, app}, {app, quiet}} {
+		ls := containerListeners(cs)
+		if len(ls) != 1 || !ls[0].Skip {
+			t.Errorf("%+v: want one listener, skipped", ls)
+		}
 	}
 }
 
