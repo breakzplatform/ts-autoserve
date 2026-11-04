@@ -169,7 +169,7 @@ func containerListeners(cs []container) []Listener {
 			continue
 		}
 		name := containerName(c)
-		skip, _ := strconv.ParseBool(c.Labels[SkipLabel])
+		skip := optedOut(c.Labels)
 		for _, p := range c.Ports {
 			if p.Type != "tcp" || p.PublicPort == 0 {
 				continue
@@ -192,6 +192,21 @@ func containerListeners(cs []container) []Listener {
 		}
 	}
 	return values(seen)
+}
+
+// optedOut reads the skip label. Anything but a plain no counts: whoever set the
+// label wanted something, and a value this code cannot read should not put the
+// container on the tailnet, or on the internet.
+func optedOut(labels map[string]string) bool {
+	value, set := labels[SkipLabel]
+	if !set {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "false", "f", "0", "no", "n", "off":
+		return false
+	}
+	return true
 }
 
 func containerName(c container) string {

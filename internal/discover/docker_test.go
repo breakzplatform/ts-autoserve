@@ -198,7 +198,11 @@ func TestDockerBindRules(t *testing.T) {
 }
 
 func TestDockerSkipLabel(t *testing.T) {
-	for value, skip := range map[string]bool{"true": true, "1": true, "TRUE": true, "false": false, "": false, "nope": false} {
+	for value, skip := range map[string]bool{
+		"true": true, "1": true, "TRUE": true, "yes": true, "on": true, "Y": true,
+		"": true, "nope": true, // uncertain: whoever set the label wanted something
+		"false": false, "0": false, "no": false, "off": false, "FALSE": false, " off ": false,
+	} {
 		c := container{
 			Names: []string{"/app"}, State: "running",
 			Labels: map[string]string{SkipLabel: value},
@@ -208,6 +212,11 @@ func TestDockerSkipLabel(t *testing.T) {
 		if len(ls) != 1 || ls[0].Skip != skip {
 			t.Errorf("label %q: got %+v, want one listener with Skip %v", value, ls, skip)
 		}
+	}
+	unlabelled := container{Names: []string{"/app"}, State: "running",
+		Ports: []containerPort{{IP: "0.0.0.0", PublicPort: 3000, Type: "tcp"}}}
+	if ls := containerListeners([]container{unlabelled}); len(ls) != 1 || ls[0].Skip {
+		t.Errorf("no label: got %+v, want it not skipped", ls)
 	}
 }
 

@@ -108,7 +108,8 @@ Which container ports count:
 
 To keep a container off the tailnet, label it `ts-autoserve.skip=true`
 (`docker run -l ts-autoserve.skip=true ...`, or `labels:` in Compose). Its ports
-are left alone, including the copy Docker's proxy holds on the host.
+are left alone, including the copy Docker's proxy holds on the host. Any value
+other than `false`, `0`, `no` or `off` counts, an empty one included.
 
 The socket is `docker.socket` from the config, else `DOCKER_HOST` when it's a
 `unix://` address, else the first of `/var/run/docker.sock`,
