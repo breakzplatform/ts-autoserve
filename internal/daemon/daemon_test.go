@@ -1369,6 +1369,34 @@ func TestFailingSourceDoesNotStopTheOthers(t *testing.T) {
 	}
 }
 
+func TestPublicPortGoesWhenEverySourceFails(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg.Funnel = map[int]bool{8443: true}
+	host := &listSource{name: "host", ls: []discover.Listener{
+		{Port: 8443, PID: 1, Proc: "node", Source: "host"},
+		{Port: 3000, PID: 1, Proc: "node", Source: "host"},
+	}}
+	pub := newFakePub()
+	pub.funnel = cfg.Funnel
+	d := New(cfg, []discover.Source{host}, pub, nil)
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	host.set(nil, fmt.Errorf("lsof: killed"))
+	for range cfg.Grace {
+		if err := d.Poll(ctx); err == nil {
+			t.Fatal("want the poll to report the failure")
+		}
+	}
+	if pub.public[8443] || pub.published[8443] {
+		t.Fatal("still public with nothing able to say its server runs")
+	}
+	if !pub.published[3000] {
+		t.Error("a tailnet-only port should wait for an answer")
+	}
+}
+
 func TestContainerPortSurvivesOneFailedPollButNotAGracePeriod(t *testing.T) {
 	ctx := context.Background()
 	docker := &listSource{name: "docker", ls: []discover.Listener{{Port: 3000, Proc: "web", Source: "docker"}}}

@@ -390,6 +390,7 @@ func (d *Daemon) Poll(ctx context.Context) error {
 	d.closeFunnels(ctx)
 	live, err := d.candidates(ctx)
 	if err != nil {
+		d.expirePublic(ctx)
 		d.flush()
 		return err
 	}
@@ -589,6 +590,19 @@ func (d *Daemon) withdrawGone(ctx context.Context, live map[int]discover.Listene
 			Kind: "down", Port: port, Proc: e.proc, Source: e.source,
 		})
 	}
+}
+
+// expirePublic is withdrawGone for a poll where no source answered. Nothing says
+// whether any server still runs, which can wait for a tailnet-only port, but
+// not for a public one.
+func (d *Daemon) expirePublic(ctx context.Context) {
+	assumed := map[int]discover.Listener{}
+	for port := range d.owned {
+		if !d.Cfg.Funnel[port] {
+			assumed[port] = discover.Listener{}
+		}
+	}
+	d.withdrawGone(ctx, assumed)
 }
 
 // shutdown withdraws every mapping this run created, so a stopped daemon does
