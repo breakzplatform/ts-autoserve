@@ -22,7 +22,8 @@ type fakePub struct {
 	failPort    int   // Publish fails having written nothing
 	partial     bool  // Publish writes the mapping, then fails: a failed advertise
 	withdrawErr error // Withdraw fails having written nothing
-	calls       int   // Publish calls, to prove a batch is one round trip
+	onPublish   func([]int)
+	calls       int // Publish calls, to prove a batch is one round trip
 }
 
 func newFakePub() *fakePub {
@@ -43,6 +44,9 @@ func (f *fakePub) write(ports []int) {
 
 func (f *fakePub) Publish(_ context.Context, ports []int) error {
 	f.calls++
+	if f.onPublish != nil {
+		f.onPublish(ports)
+	}
 	for _, port := range ports {
 		if port == f.failPort {
 			return fmt.Errorf("boom")
@@ -85,6 +89,8 @@ type fakeStore struct {
 	saved []int
 	saves int
 	err   error
+	// saveErr fails every write, leaving the file as it was.
+	saveErr error
 }
 
 func (f *fakeStore) Load() (map[int]bool, error) {
@@ -99,6 +105,9 @@ func (f *fakeStore) Load() (map[int]bool, error) {
 }
 
 func (f *fakeStore) Save(ports []int) error {
+	if f.saveErr != nil {
+		return f.saveErr
+	}
 	f.saved = append([]int(nil), ports...)
 	f.ports = f.saved // the next run reads what this one wrote
 	f.saves++
@@ -347,6 +356,107 @@ func TestPartialPublishIsCleanedUpAfterARestart(t *testing.T) {
 	}
 	if pub.published[8443] || pub.public[8443] {
 		t.Fatal("8443 stayed public after its server stopped and a restart")
+	}
+}
+
+func TestPortIsRecordedBeforeItIsPublished(t *testing.T) {
+	store := &fakeStore{}
+	pub := newFakePub()
+	pub.onPublish = func([]int) {
+		if len(store.saved) != 1 || store.saved[0] != 3000 {
+			t.Errorf("state at publish time = %v, want 3000 already recorded", store.saved)
+		}
+	}
+	d := New(testConfig(t), []discover.Source{&fakeSource{ports: []int{3000}}}, pub, nil)
+	d.Store = store
+	if err := d.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !pub.published[3000] {
+		t.Fatal("not published")
+	}
+}
+
+// The daemon dies right after writing the mapping, before anything it would
+// write afterwards reaches the disk. The next run still knows the port is its.
+func TestKilledAfterPublishIsCleanedUpByTheNextRun(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg.Funnel = map[int]bool{8443: true}
+	src := &fakeSource{ports: []int{8443}}
+	pub := newFakePub()
+	pub.funnel = cfg.Funnel
+	store := &fakeStore{}
+	pub.onPublish = func([]int) { store.saveErr = fmt.Errorf("killed") }
+	d := New(cfg, []discover.Source{src}, pub, nil)
+	d.Store = store
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !pub.public[8443] {
+		t.Fatal("test setup: 8443 should be public")
+	}
+
+	store.saveErr = nil
+	pub.onPublish = nil
+	cfg.Funnel, pub.funnel = nil, nil
+	src.ports = nil
+	next := New(cfg, []discover.Source{src}, pub, nil)
+	next.Store = store
+	if err := next.reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pub.published[8443] || pub.public[8443] {
+		t.Fatal("8443 outlived the run that published it")
+	}
+}
+
+func TestPortIsNotPublishedWhileStateCannotBeWritten(t *testing.T) {
+	ctx := context.Background()
+	src := &fakeSource{ports: []int{3000}}
+	pub := newFakePub()
+	store := &fakeStore{saveErr: fmt.Errorf("disk full")}
+	d := New(testConfig(t), []discover.Source{src}, pub, nil)
+	d.Store = store
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(pub.published) != 0 {
+		t.Fatalf("published %v with no record a later run could clean up from", pub.published)
+	}
+	store.saveErr = nil
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !pub.published[3000] {
+		t.Fatal("not published once the state file could be written")
+	}
+}
+
+func TestStateIsRewrittenAfterAFailedWrite(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	src := &fakeSource{ports: []int{3000}}
+	pub := newFakePub()
+	store := &fakeStore{}
+	d := New(cfg, []discover.Source{src}, pub, nil)
+	d.Store = store
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	src.ports = nil
+	store.saveErr = fmt.Errorf("disk full")
+	for range cfg.Grace + 1 {
+		if err := d.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.saveErr = nil
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.saved) != 0 {
+		t.Fatalf("state = %v, want empty once it can be written", store.saved)
 	}
 }
 

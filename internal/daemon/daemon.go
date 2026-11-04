@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -210,7 +211,8 @@ func (d *Daemon) reclaim(ctx context.Context) error {
 			slog.Info("withdrew stale mappings", "ports", stale)
 		}
 	}
-	d.save()
+	d.dirty = true
+	d.flush()
 	return nil
 }
 
@@ -236,28 +238,32 @@ func (d *Daemon) remembered() (map[int]bool, error) {
 	return d.Store.Load()
 }
 
-// save records what the daemon currently has published, so a run that is killed
-// rather than stopped still leaves the next one able to clean up after it.
-func (d *Daemon) save() {
+// save records what the daemon currently has published, plus any ports it is
+// about to write, so a run that is killed rather than stopped still leaves the
+// next one able to clean up after it.
+func (d *Daemon) save(upcoming ...int) error {
 	if d.Store == nil || d.DryRun {
-		return
+		return nil
 	}
-	ports := make([]int, 0, len(d.owned))
+	ports := slices.Clone(upcoming)
 	for port := range d.owned {
 		ports = append(ports, port)
 	}
 	sort.Ints(ports)
-	if err := d.Store.Save(ports); err != nil {
-		slog.Warn("cannot write state", "err", err)
-	}
+	return d.Store.Save(slices.Compact(ports))
 }
 
-// flush writes the state file if this poll changed what the daemon owns.
+// flush writes the state file if what the daemon owns changed. A write that
+// fails is tried again on the next poll.
 func (d *Daemon) flush() {
-	if d.dirty {
-		d.save()
-		d.dirty = false
+	if !d.dirty {
+		return
 	}
+	if err := d.save(); err != nil {
+		slog.Warn("cannot write state", "err", err)
+		return
+	}
+	d.dirty = false
 }
 
 // rollBack withdraws the mappings a failed write may have left up. One that goes
@@ -361,6 +367,12 @@ func (d *Daemon) publishNew(ctx context.Context, live map[int]discover.Listener)
 		return nil
 	}
 
+	// Written down first: a mapping the state file does not name looks like the
+	// user's to every later run, so it could never be cleaned up.
+	if err := d.save(fresh...); err != nil {
+		slog.Error("cannot write state; publishing nothing until it can be written", "ports", fresh, "err", err)
+		return nil
+	}
 	if err := d.Pub.Publish(ctx, fresh); err != nil {
 		// Publish can fail after writing the serve config, so the batch may be
 		// up, Funnel included. It is taken down now and retried on the next
@@ -372,11 +384,10 @@ func (d *Daemon) publishNew(ctx context.Context, live map[int]discover.Listener)
 				l := live[port]
 				d.owned[port] = &entry{proc: l.Proc, source: l.Source, unconfirmed: true}
 			}
-			d.dirty = true
 		}
+		d.dirty = true
 		return nil
 	}
-	d.dirty = true
 	for _, port := range fresh {
 		l := live[port]
 		d.owned[port] = &entry{proc: l.Proc, source: l.Source}
@@ -504,7 +515,8 @@ func (d *Daemon) shutdown() {
 		return
 	}
 	d.owned = map[int]*entry{}
-	d.save()
+	d.dirty = true
+	d.flush()
 }
 
 // listening reports every local listener, before any policy is applied.
