@@ -1721,10 +1721,14 @@ func TestReclaimRewritesReAdoptedMappings(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.Mode = config.ModeAll
 	cfg.Range, _ = portset.Parse([]string{"8443"})
+	pub.public[8443] = true
 	d := New(cfg, []discover.Source{src}, pub, nil)
 	d.Store = &fakeStore{ports: []int{8443}}
 	if err := d.reclaim(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if pub.public[8443] {
+		t.Fatal("re-adopted without clearing Funnel")
 	}
 	if pub.calls != 1 || len(pub.publishes) != 1 || pub.publishes[0] != 8443 {
 		t.Fatalf("publishes %v in %d calls, want 8443 rewritten once", pub.publishes, pub.calls)

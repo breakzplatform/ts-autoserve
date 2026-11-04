@@ -356,6 +356,47 @@ func sources(ctx context.Context, cfg config.Docker) []discover.Source {
 	return []discover.Source{docker, discover.Host{}}
 }
 
+// newDaemon makes the checks that decide whether the daemon may start at all,
+// gives pub the Funnel and Services settings they allow, and wires up the rest.
+func newDaemon(ctx context.Context, cfg config.Config, pub *tsserve.Client, dryRun bool) (*daemon.Daemon, error) {
+	host, err := pub.DNSName(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("%w (is tailscaled running, and does this user have serve permission? see README)", err)
+	}
+
+	if err := checkFunnel(ctx, pub, cfg.Funnel, dryRun); err != nil {
+		return nil, err
+	}
+	if len(cfg.Service) > 0 {
+		if err := pub.CheckServices(ctx); err != nil {
+			return nil, fmt.Errorf("%w (the services block in the config asks for it)", err)
+		}
+		pub.Services = cfg.Service
+		for port, svc := range cfg.Service {
+			slog.Info("port gets a service name once published; the service must exist in the admin console and this node be approved to host it",
+				"port", port, "service", svc)
+		}
+	}
+
+	d := daemon.New(cfg, sources(ctx, cfg.Docker), pub, nil)
+	d.DryRun = dryRun
+	d.Store = state.New(state.DefaultPath())
+	// Probe the address Serve forwards to: answering there is what keeps the
+	// published URL from failing.
+	readyTimeout := time.Duration(*cfg.ReadyTimeout)
+	if readyTimeout > 0 {
+		d.Ready = func(ctx context.Context, port int) bool {
+			return probe.HTTP(ctx, fmt.Sprintf("127.0.0.1:%d", port), readyTimeout) == nil
+		}
+	}
+
+	slog.Info("ts-autoserve starting",
+		"version", buildVersion(), "node", host, "mode", cfg.Mode,
+		"interval", cfg.Interval, "grace", cfg.Grace, "ready_timeout", readyTimeout, "dry_run", dryRun,
+		"state", state.DefaultPath())
+	return d, nil
+}
+
 func run(cfgPath, mode string, once, dryRun bool) error {
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
@@ -382,47 +423,20 @@ func run(cfgPath, mode string, once, dryRun bool) error {
 		return err
 	}
 
-	pub := tsserve.New()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	host, err := pub.DNSName(ctx)
+	d, err := newDaemon(ctx, cfg, tsserve.New(), dryRun)
 	if err != nil {
-		return fmt.Errorf("%w (is tailscaled running, and does this user have serve permission? see README)", err)
-	}
-
-	if err := checkFunnel(ctx, pub, cfg.Funnel, dryRun); err != nil {
 		return err
 	}
-	if len(cfg.Service) > 0 {
-		if err := pub.CheckServices(ctx); err != nil {
-			return fmt.Errorf("%w (the services block in the config asks for it)", err)
-		}
-		pub.Services = cfg.Service
-		for port, svc := range cfg.Service {
-			slog.Info("port gets a service name once published; the service must exist in the admin console and this node be approved to host it",
-				"port", port, "service", svc)
-		}
-	}
-
-	d := daemon.New(cfg, sources(ctx, cfg.Docker), pub, notifiers)
+	d.Notifiers = notifiers
 	d.Messages = messages
-	d.DryRun = dryRun
-	d.Store = state.New(state.DefaultPath())
-	// Probe the address Serve forwards to: answering there is what keeps the
-	// published URL from failing.
-	readyTimeout := time.Duration(*cfg.ReadyTimeout)
-	if readyTimeout > 0 {
-		d.Ready = func(ctx context.Context, port int) bool {
-			return probe.HTTP(ctx, fmt.Sprintf("127.0.0.1:%d", port), readyTimeout) == nil
-		}
-	}
 
-	slog.Info("ts-autoserve starting",
-		"version", buildVersion(), "node", host, "mode", cfg.Mode,
-		"interval", cfg.Interval, "grace", cfg.Grace, "ready_timeout", readyTimeout, "dry_run", dryRun,
-		"state", state.DefaultPath())
+	return execute(ctx, d, once)
+}
 
+func execute(ctx context.Context, d *daemon.Daemon, once bool) error {
 	if once {
 		return d.Once(ctx)
 	}

@@ -44,6 +44,15 @@ type Client struct {
 	tailnet string // cached MagicDNS suffix, e.g. "example-tailnet.ts.net"
 }
 
+// NewAt returns a client bound to the tailscaled listening on this socket.
+func NewAt(socket string) *Client {
+	c := New()
+	c.lc.Socket = socket
+	c.lc.UseSocketOnly = true
+	c.lc.OmitAuth = true
+	return c
+}
+
 // New returns a client bound to the local tailscaled.
 func New() *Client {
 	return &Client{

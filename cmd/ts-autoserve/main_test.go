@@ -1,10 +1,31 @@
 package main
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/breakzplatform/ts-autoserve/internal/config"
+	"github.com/breakzplatform/ts-autoserve/internal/daemon"
+	"github.com/breakzplatform/ts-autoserve/internal/discover"
+	"github.com/breakzplatform/ts-autoserve/internal/state"
+	"github.com/breakzplatform/ts-autoserve/internal/tsserve"
+	"tailscale.com/ipn"
 )
 
 // The version a release stamps in with -ldflags is what both spellings print.
@@ -25,5 +46,383 @@ func TestVersionFromLdflags(t *testing.T) {
 		if got := strings.TrimSpace(string(out)); got != "ts-autoserve v9.8.7" {
 			t.Errorf("%v printed %q, want ts-autoserve v9.8.7", args, got)
 		}
+	}
+}
+
+const nodeName = "laptop.example-tailnet.ts.net"
+
+// funnelCaps are the node capabilities a tailnet that allows Funnel grants.
+var funnelCaps = []string{"https", "funnel", "https://tailscale.com/cap/funnel-ports?ports=443,8443,10000"}
+
+// fakeTailscaled answers the local API on a unix socket, so these tests run the
+// real client against what the real daemon would be told.
+type fakeTailscaled struct {
+	mu        sync.Mutex
+	caps      []string
+	tags      []string
+	adverts   []string
+	prefsFail bool
+	serve     []byte
+}
+
+func etag(b []byte) string {
+	sum := sha256.Sum256(b)
+	return `"` + hex.EncodeToString(sum[:]) + `"`
+}
+
+func (f *fakeTailscaled) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch r.URL.Path {
+	case "/localapi/v0/status":
+		capMap := map[string]any{}
+		for _, c := range f.caps {
+			capMap[c] = nil
+		}
+		self := map[string]any{"DNSName": nodeName + ".", "CapMap": capMap}
+		if len(f.tags) > 0 {
+			self["Tags"] = f.tags
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"BackendState": "Running", "Self": self,
+			"CurrentTailnet": map[string]any{"MagicDNSSuffix": "example-tailnet.ts.net"},
+		})
+	case "/localapi/v0/prefs":
+		if f.prefsFail {
+			http.Error(w, "prefs refused", http.StatusInternalServerError)
+			return
+		}
+		if r.Method == http.MethodPatch {
+			var mp ipn.MaskedPrefs
+			if err := json.NewDecoder(r.Body).Decode(&mp); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			f.adverts = mp.AdvertiseServices
+		}
+		json.NewEncoder(w).Encode(ipn.Prefs{AdvertiseServices: f.adverts})
+	case "/localapi/v0/serve-config":
+		switch r.Method {
+		case http.MethodGet:
+			w.Header().Set("Etag", etag(f.serve))
+			w.Write(f.serve)
+		case http.MethodPost:
+			if r.Header.Get("If-Match") != etag(f.serve) {
+				http.Error(w, "etag mismatch", http.StatusPreconditionFailed)
+				return
+			}
+			f.serve, _ = io.ReadAll(r.Body)
+		}
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (f *fakeTailscaled) config(t *testing.T) ipn.ServeConfig {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var sc *ipn.ServeConfig
+	if err := json.Unmarshal(f.serve, &sc); err != nil {
+		t.Fatalf("decode serve config %q: %v", f.serve, err)
+	}
+	if sc == nil {
+		return ipn.ServeConfig{}
+	}
+	return *sc
+}
+
+// startDaemon writes yaml as the config, keeps the state file in a temp dir, and
+// goes through the same wiring run does.
+func startDaemon(t *testing.T, f *fakeTailscaled, yaml string) (*daemon.Daemon, error) {
+	t.Helper()
+	if f.serve == nil {
+		f.serve = []byte("null")
+	}
+	dir, err := os.MkdirTemp("", "ts") // unix socket paths are short
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+	socket := filepath.Join(dir, "tailscaled.sock")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(f)
+	srv.Listener = ln
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte("docker: {enabled: false}\n"+yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	return newDaemon(context.Background(), cfg, tsserve.NewAt(socket), false)
+}
+
+type listening []int
+
+func (listening) Name() string { return "test" }
+
+func (l listening) Listeners(context.Context) ([]discover.Listener, error) {
+	out := make([]discover.Listener, 0, len(l))
+	for _, port := range l {
+		out = append(out, discover.Listener{Port: port, PID: 1, Proc: "server", Source: "test"})
+	}
+	return out, nil
+}
+
+func hostPort(port int) ipn.HostPort {
+	return ipn.HostPort(nodeName + ":" + strconv.Itoa(port))
+}
+
+func TestRefusesToStartWithoutFunnelAccess(t *testing.T) {
+	for name, caps := range map[string][]string{
+		"no attribute": {"https"},
+		"port closed":  {"https", "funnel", "https://tailscale.com/cap/funnel-ports?ports=443"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeTailscaled{caps: caps}
+			_, err := startDaemon(t, f, `funnel_ports: ["8443"]`+"\n")
+			if err == nil || !strings.Contains(err.Error(), "funnel_ports") {
+				t.Fatalf("err = %v, want a refusal naming funnel_ports", err)
+			}
+		})
+	}
+}
+
+func TestRefusesToStartServicesOnAnUntaggedNode(t *testing.T) {
+	f := &fakeTailscaled{}
+	_, err := startDaemon(t, f, `services: {"5173": web}`+"\n")
+	if err == nil || !strings.Contains(err.Error(), "tagged node") {
+		t.Fatalf("err = %v, want a refusal about tags", err)
+	}
+}
+
+func TestFunnelGoesOnThroughTheWiring(t *testing.T) {
+	f := &fakeTailscaled{caps: funnelCaps}
+	d, err := startDaemon(t, f, "mode: dev\ndev_ports: [\"3000\"]\nready_timeout: 0\nfunnel_ports: [\"8443\"]\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Sources = []discover.Source{listening{3000, 8443}}
+	if err := d.Once(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	sc := f.config(t)
+	if want := map[ipn.HostPort]bool{hostPort(8443): true}; !reflect.DeepEqual(sc.AllowFunnel, want) {
+		t.Fatalf("AllowFunnel = %v, want %v", sc.AllowFunnel, want)
+	}
+	if sc.TCP[3000] == nil || sc.TCP[8443] == nil {
+		t.Fatalf("TCP = %v, want both ports", sc.TCP)
+	}
+}
+
+func TestServiceGoesOnThroughTheWiring(t *testing.T) {
+	f := &fakeTailscaled{tags: []string{"tag:dev"}}
+	d, err := startDaemon(t, f, "mode: dev\ndev_ports: [\"5173\"]\nready_timeout: 0\nservices: {\"5173\": web}\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Sources = []discover.Source{listening{5173}}
+	if err := d.Once(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if f.config(t).Services["svc:web"] == nil {
+		t.Fatalf("services = %+v, want svc:web", f.config(t).Services)
+	}
+	if !reflect.DeepEqual(f.adverts, []string{"svc:web"}) {
+		t.Fatalf("advertised %v", f.adverts)
+	}
+}
+
+// A failure to advertise comes after the serve config is written. The Funnel
+// port in the same batch must not stay public on the strength of that write.
+func TestFailedAdvertiseTakesThePublicPortBackDown(t *testing.T) {
+	f := &fakeTailscaled{caps: funnelCaps, tags: []string{"tag:dev"}, prefsFail: true}
+	d, err := startDaemon(t, f, "mode: dev\ndev_ports: [\"5173\"]\nready_timeout: 0\nfunnel_ports: [\"8443\"]\nservices: {\"5173\": web}\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Sources = []discover.Source{listening{5173, 8443}}
+	ctx := context.Background()
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	sc := f.config(t)
+	if len(sc.AllowFunnel) != 0 || sc.TCP[8443] != nil {
+		t.Fatalf("after a failed advertise: %+v, want nothing up", sc)
+	}
+
+	f.mu.Lock()
+	f.prefsFail = false
+	f.mu.Unlock()
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if sc := f.config(t); !sc.AllowFunnel[hostPort(8443)] {
+		t.Fatalf("not retried once advertising worked: %+v", sc)
+	}
+}
+
+// The real Funnel state decides what happens at startup, through the real client.
+func TestStartupClosesWhatIsNoLongerWanted(t *testing.T) {
+	public := fmt.Sprintf(`{"TCP":{"8443":{"HTTPS":true}},"Web":{"%[1]s":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8443"}}}},"AllowFunnel":{"%[1]s":true}}`, hostPort(8443))
+	statePath := func() string { return state.DefaultPath() }
+	for _, tc := range []struct {
+		name      string
+		prepare   func(t *testing.T)
+		listening listening
+		wantUp    bool
+		wantOpen  bool
+	}{
+		{"recorded, off the list, still running", func(t *testing.T) {
+			if err := state.New(statePath()).Save([]int{8443}); err != nil {
+				t.Fatal(err)
+			}
+		}, listening{8443}, true, false},
+		{"recorded, server stopped", func(t *testing.T) {
+			if err := state.New(statePath()).Save([]int{8443}); err != nil {
+				t.Fatal(err)
+			}
+		}, nil, false, false},
+		{"state file deleted", func(*testing.T) {}, listening{8443}, true, false},
+		{"state file corrupt", func(t *testing.T) {
+			if err := os.MkdirAll(filepath.Dir(statePath()), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(statePath(), []byte("{not json"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, nil, true, false},
+		{"recorded file names something else: the user's", func(t *testing.T) {
+			if err := state.New(statePath()).Save([]int{3000}); err != nil {
+				t.Fatal(err)
+			}
+		}, nil, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeTailscaled{serve: []byte(public)}
+			d, err := startDaemon(t, f, "mode: all\nport_range: [\"8000-9000\"]\nready_timeout: 0\n")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.prepare(t)
+			d.Sources = []discover.Source{tc.listening}
+			if err := d.Once(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			sc := f.config(t)
+			if up := sc.TCP[8443] != nil; up != tc.wantUp {
+				t.Errorf("mapping up = %v, want %v: %+v", up, tc.wantUp, sc)
+			}
+			if open := sc.AllowFunnel[hostPort(8443)]; open != tc.wantOpen {
+				t.Errorf("public = %v, want %v: %+v", open, tc.wantOpen, sc)
+			}
+		})
+	}
+}
+
+// -once goes through the startup pass, or it would forget the last run's ports.
+func TestOnceKeepsTheLastRunsPorts(t *testing.T) {
+	f := &fakeTailscaled{}
+	d, err := startDaemon(t, f, "mode: dev\ndev_ports: [\"3000\",\"5173\"]\nready_timeout: 0\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := state.New(state.DefaultPath())
+	if err := store.Save([]int{3000}); err != nil {
+		t.Fatal(err)
+	}
+	f.serve = []byte(`{"TCP":{"3000":{"HTTPS":true}}}`)
+	d.Sources = []discover.Source{listening{3000, 5173}}
+	if err := execute(context.Background(), d, true); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[int]bool{3000: true, 5173: true}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("state = %v, want %v", got, want)
+	}
+}
+
+// silentServers accepts connections and never replies.
+func silentServers(t *testing.T, n int) []int {
+	t.Helper()
+	var ports []int
+	for range n {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				t.Cleanup(func() { conn.Close() })
+			}
+		}()
+		ports = append(ports, ln.Addr().(*net.TCPAddr).Port)
+	}
+	return ports
+}
+
+func TestProbeHoldsBackASilentServerThroughTheWiring(t *testing.T) {
+	const timeout = 300 * time.Millisecond
+	silent := silentServers(t, 5)
+	var quoted []string
+	for _, port := range silent {
+		quoted = append(quoted, fmt.Sprintf("%q", strconv.Itoa(port)))
+	}
+	answering := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(answering.Close)
+	port := answering.Listener.Addr().(*net.TCPAddr).Port
+	quoted = append(quoted, fmt.Sprintf("%q", strconv.Itoa(port)))
+
+	f := &fakeTailscaled{}
+	d, err := startDaemon(t, f, fmt.Sprintf("mode: dev\ndev_ports: [%s]\nready_timeout: %s\n", strings.Join(quoted, ","), timeout))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Sources = []discover.Source{listening(append(silent, port))}
+	start := time.Now()
+	if err := d.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took >= 2*timeout {
+		t.Errorf("poll took %v, want about one probe timeout (%v)", took, timeout)
+	}
+	sc := f.config(t)
+	if sc.TCP[uint16(port)] == nil {
+		t.Errorf("the server that answers was not published: %v", sc.TCP)
+	}
+	for _, p := range silent {
+		if sc.TCP[uint16(p)] != nil {
+			t.Errorf("silent port %d was published", p)
+		}
+	}
+}
+
+func TestSourcesHideDockerProxyOnlyWhenDockerIsNotTurnedOff(t *testing.T) {
+	ctx := context.Background()
+	off := false
+	t.Setenv("DOCKER_HOST", "unix:///does/not/exist.sock")
+	if got := sources(ctx, config.Docker{Enabled: &off}); !reflect.DeepEqual(got, []discover.Source{discover.Host{}}) {
+		t.Errorf("docker.enabled false: %+v", got)
+	}
+	want := []discover.Source{discover.Host{HideDockerProxy: true}}
+	if got := sources(ctx, config.Docker{}); !reflect.DeepEqual(got, want) {
+		t.Errorf("no socket: %+v, want %+v", got, want)
 	}
 }
