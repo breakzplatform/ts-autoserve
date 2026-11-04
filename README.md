@@ -159,6 +159,9 @@ The rules are strict on purpose:
   marks the port `public` (`"funnel": true` in JSON).
 - **Off when you take it out.** Remove a port from the list and restart: a
   mapping the daemon re-adopts is written again, tailnet-only.
+- **Not gone if the daemon is killed.** Nothing withdraws a Funnel mapping after
+  `SIGKILL` or a crash until the daemon starts again. If it won't, check
+  `tailscale funnel status`.
 - **Checked against the serve config at startup.** The daemon reads what is
   really public, not only its state file. A public port its state file doesn't
   name is yours: it stays, and the log and a `warning` notification name it. With
@@ -580,9 +583,12 @@ fails, it prints a warning on stderr and reports every `process` as `null`.
   turned off, with a warning (see [Public ports](#public-ports-funnel)).
 - **Expose anything publicly on its own.** It uses Serve (tailnet-only). Funnel
   is used only for the ports you list in `funnel_ports`, one by one.
-- **Leave its own mappings behind.** On shutdown it withdraws what it published.
-  On startup it clears what a previous run left behind, but only mappings that run
-  recorded as its own, and only where the port has stopped listening.
+- **Leave its own mappings behind, if it gets the chance.** On shutdown it
+  withdraws what it published. On startup it clears what a previous run left
+  behind, but only mappings that run recorded as its own, and only where the port
+  has stopped listening or is no longer wanted. Killed without a restart
+  (`SIGKILL`, a crash, a power cut), it leaves its mappings up, **Funnel
+  included**, until the next start: see [SECURITY.md](SECURITY.md).
 
 ## How it compares
 

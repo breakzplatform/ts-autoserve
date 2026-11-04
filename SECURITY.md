@@ -32,6 +32,16 @@ startup it reads the real Funnel state from the serve config:
 | No readable state file, in `funnel_ports`, server stopped | withdrawn, with a warning naming it |
 | No readable state file, not in `funnel_ports` | Funnel off, tailnet mapping kept, with a warning naming it |
 
+**Killing the daemon without restarting it leaves its mappings up, Funnel
+included.** `SIGKILL`, a crash, a power cut, or a service manager that gives up
+restarting it: nothing is left running to withdraw them, and tailscaled keeps
+serving what is in its serve config, across reboots too. They are cleaned up the
+next time the daemon starts, and not before. A normal stop (`SIGTERM`, Ctrl-C,
+`ts-autoserve service uninstall`) withdraws them, unless tailscaled refuses, in
+which case the next start does. If you won't be starting it again, check with
+`tailscale funnel status`, and close anything left with `tailscale funnel reset`,
+which removes the rest of the serve config as well.
+
 A first run and a deleted state file look the same, so the last row also applies
 to a Funnel you opened by hand before the first run. It costs one `tailscale
 funnel` to reopen, and a mapping you open after that is left alone.
@@ -116,6 +126,8 @@ readable only by you (`chmod 600`).
   show to the whole internet, unauthenticated. A dev server with a debug page or
   an admin route is not. Remove the port from the list when you are done: on the
   next start, the daemon turns Funnel off for it.
+- If the daemon was killed rather than stopped and won't be started again, check
+  `tailscale funnel status`: its Funnel mappings are still up.
 
 ## Reporting a vulnerability
 
