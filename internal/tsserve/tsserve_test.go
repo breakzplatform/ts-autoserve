@@ -655,8 +655,9 @@ func TestWithdrawInALaterRunStillTellsServicesApart(t *testing.T) {
 	if err := c.Publish(ctx, []int{5173}); err != nil {
 		t.Fatal(err)
 	}
-	next, _ := newClient(t)
-	next.lc = c.lc
+	next := New()
+	next.lc.OmitAuth = true
+	next.lc.Dial = c.lc.Dial
 	next.Services = c.Services
 	if err := next.Withdraw(ctx, []int{5173}); err != nil {
 		t.Fatal(err)
