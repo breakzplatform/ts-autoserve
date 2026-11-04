@@ -1358,7 +1358,7 @@ func TestContainerLabelledSkipLaterIsWithdrawnAtStartup(t *testing.T) {
 func TestFailingSourceDoesNotStopTheOthers(t *testing.T) {
 	ctx := context.Background()
 	docker := &listSource{name: "docker", err: fmt.Errorf("permission denied")}
-	host := &listSource{name: "host", ls: []discover.Listener{{Port: 3000, Source: "host"}}}
+	host := &listSource{name: "host", ls: []discover.Listener{{Port: 3000, PID: 42, Proc: "node", Source: "host"}}}
 	pub := newFakePub()
 	d := New(testConfig(t), []discover.Source{docker, host}, pub, nil)
 	if err := d.Poll(ctx); err != nil {
@@ -1394,6 +1394,76 @@ func TestPublicPortGoesWhenEverySourceFails(t *testing.T) {
 	}
 	if !pub.published[3000] {
 		t.Error("a tailnet-only port should wait for an answer")
+	}
+}
+
+func TestDockerProxyPortIsWithheldWhileDockerFails(t *testing.T) {
+	for name, l := range map[string]discover.Listener{
+		"named":        {Port: 8443, PID: 77, Proc: "docker-proxy", Source: "host"},
+		"truncated":    {Port: 8443, PID: 77, Proc: "com.docke", Source: "host"},
+		"unattributed": {Port: 8443, Source: "host"}, // root's proxy, seen from an unprivileged ss
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			cfg := testConfig(t)
+			cfg.Funnel = map[int]bool{8443: true}
+			docker := &listSource{name: "docker", err: fmt.Errorf("docker restarting")}
+			host := &listSource{name: "host", ls: []discover.Listener{l}}
+			pub := newFakePub()
+			pub.funnel = cfg.Funnel
+			d := New(cfg, []discover.Source{docker, host}, pub, nil)
+			if err := d.Poll(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if pub.published[8443] {
+				t.Fatal("published a port Docker may have opted out, while Docker cannot say")
+			}
+
+			// Docker answers: the opt-out holds.
+			docker.set([]discover.Listener{{Port: 8443, Proc: "quiet", Source: "docker", Skip: true}}, nil)
+			if err := d.Poll(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if pub.published[8443] {
+				t.Fatal("published an opted-out container")
+			}
+		})
+	}
+}
+
+func TestContainerPortGoesWhileDockerFailsEvenIfTheHostSeesTheProxy(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg.Funnel = map[int]bool{8443: true}
+	docker := &listSource{name: "docker", ls: []discover.Listener{{Port: 8443, Proc: "web", Source: "docker"}}}
+	host := &listSource{name: "host", ls: []discover.Listener{{Port: 8443, PID: 77, Proc: "docker-proxy", Source: "host"}}}
+	pub := newFakePub()
+	pub.funnel = cfg.Funnel
+	d := New(cfg, []discover.Source{docker, host}, pub, nil)
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	docker.set(nil, fmt.Errorf("docker restarting"))
+	for range cfg.Grace {
+		if err := d.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if pub.public[8443] {
+		t.Fatal("still public on the word of Docker's proxy")
+	}
+}
+
+func TestOwnProcessIsPublishedWhileDockerFails(t *testing.T) {
+	docker := &listSource{name: "docker", err: fmt.Errorf("docker restarting")}
+	host := &listSource{name: "host", ls: []discover.Listener{{Port: 3000, PID: 42, Proc: "node", Source: "host"}}}
+	pub := newFakePub()
+	d := New(testConfig(t), []discover.Source{docker, host}, pub, nil)
+	if err := d.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !pub.published[3000] {
+		t.Fatal("a named host process should not wait for Docker")
 	}
 }
 

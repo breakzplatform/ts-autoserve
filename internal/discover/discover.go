@@ -5,7 +5,13 @@
 // publish onto the same shape, so the daemon judges and publishes both alike.
 package discover
 
-import "context"
+import (
+	"context"
+	"strings"
+)
+
+// DockerSource is the Name of the Docker source.
+const DockerSource = "docker"
 
 // Listener is one local service found by a Source.
 type Listener struct {
@@ -19,6 +25,28 @@ type Listener struct {
 	// matters because the same port also shows up on the host, held by
 	// Docker's proxy process.
 	Skip bool
+}
+
+// dockerProxies are the processes that hold a container's published port on the
+// host, cut to the 9 characters lsof prints by default.
+var dockerProxies = []string{"docker-pr", "com.docke", "vpnkit", "rootlessk", "rootlessp"}
+
+// DockerProxy reports whether this host listener is, by its name, Docker's
+// proxy for a container's port. Only Docker can say which container that is, and
+// whether it opted out.
+func (l Listener) DockerProxy() bool {
+	for _, name := range dockerProxies {
+		if strings.HasPrefix(l.Proc, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// MaybeDockerProxy also counts a listener with no process name: Docker's proxy
+// runs as root, and ss run by another user cannot name it.
+func (l Listener) MaybeDockerProxy() bool {
+	return l.DockerProxy() || l.Proc == ""
 }
 
 // Source reports the services currently listening.

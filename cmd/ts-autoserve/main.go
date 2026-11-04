@@ -328,10 +328,12 @@ func checkFunnel(ctx context.Context, pub *tsserve.Client, funnel map[int]bool, 
 // is named after the container, not after the proxy process Docker runs for
 // it on the host.
 func sources(ctx context.Context, cfg config.Docker) []discover.Source {
-	host := discover.Host{}
 	if cfg.Enabled != nil && !*cfg.Enabled {
-		return []discover.Source{host}
+		return []discover.Source{discover.Host{}}
 	}
+	// With no Docker source, nothing could say whether a container behind
+	// Docker's proxy opted out.
+	host := discover.Host{HideDockerProxy: true}
 	insist := cfg.Enabled != nil && *cfg.Enabled
 	socket := discover.DockerSocket(cfg.Socket)
 	if socket == "" {
@@ -351,7 +353,7 @@ func sources(ctx context.Context, cfg config.Docker) []discover.Source {
 	} else {
 		slog.Debug("watching Docker containers", "socket", socket)
 	}
-	return []discover.Source{docker, host}
+	return []discover.Source{docker, discover.Host{}}
 }
 
 func run(cfgPath, mode string, once, dryRun bool) error {

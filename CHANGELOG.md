@@ -20,7 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   block in the config (`enabled`, `socket`) chooses whether and where to look.
   When Docker is stopped or refuses the socket, host ports keep working and
   container ports are withdrawn after the grace period; the failure is logged
-  when it starts and when it ends.
+  when it starts and when it ends. Meanwhile a host port held by Docker's proxy,
+  or by a process that can't be named, isn't published, since only Docker knows
+  whether its container opted out.
 - A port is published only once its server answers. The daemon sends a new port
   one `GET /` on 127.0.0.1 and waits `ready_timeout` (2s) for any reply; a dev
   server that binds before its first build is done is asked again on the next

@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -16,17 +17,28 @@ import (
 //
 // Only loopback and wildcard binds count. A server bound to one LAN address is
 // deliberately not ours to publish.
-type Host struct{}
+type Host struct {
+	// HideDockerProxy leaves out Docker's proxy processes, for when Docker is in
+	// use but its socket was not found: nothing can say whether the container
+	// behind one opted out.
+	HideDockerProxy bool
+}
 
 func (Host) Name() string { return "host" }
 
 func (h Host) Listeners(ctx context.Context) ([]Listener, error) {
+	var ls []Listener
+	var err error
 	switch runtime.GOOS {
 	case "linux":
-		return h.fromLinux(ctx)
+		ls, err = h.fromLinux(ctx)
 	default:
-		return h.fromLsof(ctx)
+		ls, err = h.fromLsof(ctx)
 	}
+	if h.HideDockerProxy {
+		ls = slices.DeleteFunc(ls, Listener.DockerProxy)
+	}
+	return ls, err
 }
 
 // lsof -nP -iTCP -sTCP:LISTEN, one row per socket:

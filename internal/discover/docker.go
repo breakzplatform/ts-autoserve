@@ -58,7 +58,7 @@ func NewDocker(socket string) *Docker {
 	}
 }
 
-func (*Docker) Name() string { return "docker" }
+func (*Docker) Name() string { return DockerSource }
 
 // apiTimeout bounds one request that is not the events stream.
 const apiTimeout = 10 * time.Second

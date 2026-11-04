@@ -119,7 +119,10 @@ ignored, since its ports aren't on this one. The user running ts-autoserve needs
 access to the socket, which on Linux usually means the `docker` group. If Docker
 is stopped or the socket refuses the daemon, it says so once in the log, keeps
 publishing host ports, and container ports are withdrawn after the grace period
-as if they had stopped.
+as if they had stopped. Until Docker answers again, a host port held by Docker's
+proxy, or by a process the daemon can't name, isn't published either: only Docker
+can say whether the container behind it opted out. `docker.enabled: false` turns
+all of this off, and Docker's proxy ports count as plain host ports.
 
 ### Public ports (Funnel)
 

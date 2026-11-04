@@ -660,6 +660,16 @@ func (d *Daemon) listening(ctx context.Context) (map[int]discover.Listener, erro
 			}
 		}
 	}
+	// Docker alone knows which container a proxy on the host stands for, and
+	// whether it opted out. Until it answers, such a port is not published.
+	if d.failing[discover.DockerSource] {
+		for port, l := range out {
+			if l.MaybeDockerProxy() {
+				slog.Debug("withheld until Docker answers; may be Docker's proxy", "port", port, "proc", l.Proc)
+				delete(out, port)
+			}
+		}
+	}
 	// Only when no source answered is there nothing to go on. One that did,
 	// even with nothing listening, is a real answer: without it, ports of a
 	// failing Docker would stay published while nothing else listened.
