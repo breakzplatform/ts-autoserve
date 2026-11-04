@@ -211,11 +211,16 @@ until then. So before publishing a new port, the daemon sends it one plain
 included. A port that doesn't answer stays unpublished and is asked again on
 the next poll; its notification goes out once it's published.
 
+A poll asks at most 16 ports, the ones asked longest ago first, so it never waits
+longer than one `ready_timeout`. A port that stays silent is asked on every poll
+for its first minute, then less and less often, down to once every 5 minutes.
+
 A port that never answers HTTP may still be worth publishing, so after
 `ready_max_wait` (a minute) it's published anyway, with a warning in the log.
-That also catches a server bound only to `::1`, which Serve can't reach either.
-`ready_max_wait: 0` waits forever, and `ready_timeout: 0` turns the probe off
-and publishes on bind, as before 0.3.
+Not a Funnel port: one of those stays off until it answers, however long that
+takes. `ready_max_wait: 0` waits forever, and `ready_timeout: 0` turns the probe
+off and publishes on bind, as before 0.3. That goes for Funnel ports too, so
+leave the probe on if you list any.
 
 ## Install
 
@@ -338,7 +343,7 @@ port_range: ["3000-9999"]   # only used by mode "all"
 agent_pattern: "claude|codex|cursor|windsurf|antigravity|\\bagy\\b|aider|opencode|goose|devin|copilot|\\bgrok\\b"
 agent_ephemeral_from: 49152   # in agent mode, ignore ports from here up; 0 disables
 ready_timeout: 2s    # a new port must answer HTTP within this to be published; 0 disables
-ready_max_wait: 1m   # publish a port that never answers after this long; 0 waits forever
+ready_max_wait: 1m   # publish a port that never answers after this long; 0 waits forever; never for Funnel
 
 funnel_ports: []     # public internet, unauthenticated; only 443, 8443, 10000 (see above)
 services: {}         # "5173": web serves it at https://web.<tailnet>.ts.net/ too (see above)

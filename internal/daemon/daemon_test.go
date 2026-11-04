@@ -1127,16 +1127,152 @@ func TestAgentEphemeralPortIsNotPublishedInBothMode(t *testing.T) {
 
 // fakeReady answers for the ports in up, and counts the probes.
 type fakeReady struct {
-	mu     sync.Mutex
-	up     map[int]bool
-	probes int
+	mu      sync.Mutex
+	up      map[int]bool
+	hold    time.Duration // how long each probe takes
+	probes  int
+	running int
+	peak    int // most probes running at once
 }
 
 func (f *fakeReady) ready(_ context.Context, port int) bool {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.probes++
-	return f.up[port]
+	f.running++
+	f.peak = max(f.peak, f.running)
+	up := f.up[port]
+	f.mu.Unlock()
+	time.Sleep(f.hold)
+	f.mu.Lock()
+	f.running--
+	f.mu.Unlock()
+	return up
+}
+
+// manyPorts is a config and a source with n ports the mode wants.
+func manyPorts(t *testing.T, n int) (config.Config, *fakeSource) {
+	t.Helper()
+	cfg := testConfig(t)
+	cfg.Mode = config.ModeAll
+	var err error
+	if cfg.Range, err = portset.Parse([]string{"20000-29999"}); err != nil {
+		t.Fatal(err)
+	}
+	src := &fakeSource{}
+	for i := range n {
+		src.ports = append(src.ports, 20000+i)
+	}
+	return cfg, src
+}
+
+func TestProbesAreCappedPerPoll(t *testing.T) {
+	ctx := context.Background()
+	cfg, src := manyPorts(t, 300)
+	zero := config.Duration(0)
+	cfg.ReadyMaxWait = &zero
+	d := New(cfg, []discover.Source{src}, newFakePub(), nil)
+	probe := &fakeReady{hold: time.Millisecond}
+	d.Ready = probe.ready
+	for range 5 {
+		if err := d.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if probe.probes > 5*maxProbes {
+		t.Errorf("%d probes over 5 polls, want at most %d", probe.probes, 5*maxProbes)
+	}
+	if probe.peak > maxProbes {
+		t.Errorf("%d probes at once, want at most %d", probe.peak, maxProbes)
+	}
+}
+
+func TestEveryWaitingPortGetsItsTurn(t *testing.T) {
+	ctx := context.Background()
+	cfg, src := manyPorts(t, 300)
+	last := src.ports[len(src.ports)-1]
+	pub := newFakePub()
+	d := New(cfg, []discover.Source{src}, pub, nil)
+	d.Ready = (&fakeReady{up: map[int]bool{last: true}}).ready
+	for range 300/maxProbes + 1 {
+		if err := d.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !pub.published[last] {
+		t.Fatal("the last port in the list never got probed")
+	}
+}
+
+func TestSilentPortIsAskedLessOftenAsTimeGoesBy(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	zero := config.Duration(0)
+	cfg.ReadyMaxWait = &zero
+	d := New(cfg, []discover.Source{&fakeSource{ports: []int{3000}}}, newFakePub(), nil)
+	probe := &fakeReady{}
+	d.Ready = probe.ready
+	now := time.Unix(1_000_000, 0)
+	d.now = func() time.Time { return now }
+	const polls = 720 // an hour, every 5 seconds
+	for range polls {
+		if err := d.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(5 * time.Second)
+	}
+	if probe.probes > polls/10 {
+		t.Errorf("%d probes over %d polls of a silent port", probe.probes, polls)
+	}
+	if probe.probes < 12 {
+		t.Errorf("only %d probes: the first minute should be asked every poll", probe.probes)
+	}
+}
+
+func TestPollWaitsAtMostOneProbeTimeout(t *testing.T) {
+	cfg, src := manyPorts(t, 300)
+	d := New(cfg, []discover.Source{src}, newFakePub(), nil)
+	const timeout = 300 * time.Millisecond
+	d.Ready = (&fakeReady{hold: timeout}).ready
+	start := time.Now()
+	if err := d.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took >= 2*timeout {
+		t.Errorf("poll took %v, want about one probe timeout (%v)", took, timeout)
+	}
+}
+
+func TestNeverAnsweringFunnelPortDoesNotGoPublic(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg.Funnel = map[int]bool{8443: true}
+	wait := config.Duration(time.Minute)
+	cfg.ReadyMaxWait = &wait
+	pub := newFakePub()
+	pub.funnel = cfg.Funnel
+	d := New(cfg, []discover.Source{&fakeSource{ports: []int{8443}}}, pub, nil)
+	probe := &fakeReady{up: map[int]bool{}}
+	d.Ready = probe.ready
+	now := time.Unix(1_000_000, 0)
+	d.now = func() time.Time { return now }
+	for range 10 {
+		if err := d.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(time.Hour)
+	}
+	if pub.published[8443] {
+		t.Fatal("a port that never answered went public after ready_max_wait")
+	}
+
+	// It does answer in the end: that is what Funnel was waiting for.
+	probe.up[8443] = true
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !pub.public[8443] {
+		t.Fatal("not public once it answered")
+	}
 }
 
 func TestPortIsNotPublishedUntilItAnswers(t *testing.T) {

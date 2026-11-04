@@ -43,7 +43,8 @@ agent_ephemeral_from: 49152
 # A new port is published once it answers an HTTP request on 127.0.0.1, so the
 # URL that reaches your phone works. Any reply counts, an error page included.
 # ready_timeout is how long each try waits (0 publishes on bind, no probe);
-# ready_max_wait is when a port that never answers goes up anyway (0: never).
+# ready_max_wait is when a port that never answers goes up anyway (0: never). A
+# port in funnel_ports never does: it stays off until it answers.
 ready_timeout: 2s
 ready_max_wait: 1m
 

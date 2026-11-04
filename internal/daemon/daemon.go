@@ -69,12 +69,31 @@ type Daemon struct {
 	ancestry map[process]bool   // spawned's verdict, for processes still listening
 	owned    map[int]*entry     // ports this daemon published, by port
 	foreign  map[int]bool       // published by someone else: never ours to touch
-	waiting  map[int]time.Time  // listening but not answering yet, since when
+	waiting  map[int]*wait      // listening but not answering yet
 	failing  map[string]bool    // sources whose last answer was an error
 	closing  map[int]bool       // foreign, public, and Funnel not off yet
 	now      func() time.Time
 	started  bool
 	dirty    bool // owned changed since the state file was last written
+}
+
+// maxProbes is how many ports one poll asks. It keeps a poll to one probe
+// timeout however many ports are waiting; the rest are asked on the next polls.
+const maxProbes = 16
+
+// A port that keeps not answering is asked every poll for probeBackoffAfter,
+// then less and less often, down to once per maxProbeInterval.
+const (
+	probeBackoffAfter = time.Minute
+	maxProbeInterval  = 5 * time.Minute
+)
+
+// wait is a port listening but not answering yet.
+type wait struct {
+	since  time.Time
+	asked  bool
+	next   time.Time // when to ask again
+	warned bool      // said once that a Funnel port is past ready_max_wait
 }
 
 // process names a listening process. The name guards against a pid reused
@@ -105,7 +124,7 @@ func New(cfg config.Config, srcs []discover.Source, pub Publisher, ns []notify.N
 		ancestry:  map[process]bool{},
 		owned:     map[int]*entry{},
 		foreign:   map[int]bool{},
-		waiting:   map[int]time.Time{},
+		waiting:   map[int]*wait{},
 		failing:   map[string]bool{},
 		closing:   map[int]bool{},
 		now:       time.Now,
@@ -501,48 +520,89 @@ func (d *Daemon) publishNew(ctx context.Context, live map[int]discover.Listener)
 	return fresh
 }
 
-// answering keeps the ports whose server answers. They are probed together,
-// so one slow server holds up a poll by one timeout, not one per port.
+// answering keeps the ports whose server answers. Up to maxProbes of those due
+// are probed together, so one poll waits at most one probe timeout, and the
+// ones asked longest ago go first, so every port gets its turn.
 //
 // A port that never answers HTTP may still be worth publishing -- a server
 // that speaks something else, or a slow first build -- so after ReadyMaxWait
-// it goes up anyway.
+// it goes up anyway. Not on Funnel: nothing that has not answered goes public.
 func (d *Daemon) answering(ctx context.Context, ports []int) []int {
 	if d.Ready == nil {
 		return ports
 	}
-	ok := make([]bool, len(ports))
+	now := d.now()
+	var due []int
+	for _, port := range ports {
+		w := d.waiting[port]
+		if w == nil {
+			w = &wait{since: now}
+			d.waiting[port] = w
+		}
+		if !now.Before(w.next) {
+			due = append(due, port)
+		}
+	}
+	sort.SliceStable(due, func(i, j int) bool {
+		return d.waiting[due[i]].next.Before(d.waiting[due[j]].next)
+	})
+	due = due[:min(len(due), maxProbes)]
+
+	replies := make([]bool, len(due))
 	var wg sync.WaitGroup
-	for i, port := range ports {
+	for i, port := range due {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ok[i] = d.Ready(ctx, port)
+			replies[i] = d.Ready(ctx, port)
 		}()
 	}
 	wg.Wait()
 
-	keep := ports[:0]
-	for i, port := range ports {
-		since, seen := d.waiting[port]
-		switch {
-		case ok[i]:
-			if seen {
-				slog.Info("answering now", "port", port, "waited", d.now().Sub(since).Round(time.Second))
+	answered := map[int]bool{}
+	for i, port := range due {
+		w := d.waiting[port]
+		answered[port] = replies[i]
+		if !replies[i] {
+			if !w.asked {
+				slog.Info("listening but not answering yet; waiting", "port", port)
 			}
-		case !seen:
-			d.waiting[port] = d.now()
-			slog.Info("listening but not answering yet; waiting", "port", port)
+			w.asked = true
+			w.next = now.Add(probeDelay(now.Sub(w.since)))
+		}
+	}
+
+	keep := ports[:0]
+	for _, port := range ports {
+		w := d.waiting[port]
+		switch {
+		case answered[port]:
+			if w.asked {
+				slog.Info("answering now", "port", port, "waited", now.Sub(w.since).Round(time.Second))
+			}
+		case !d.waitedOut(w.since):
 			continue
-		case !d.waitedOut(since):
+		case d.Cfg.Funnel[port]:
+			if !w.warned {
+				w.warned = true
+				slog.Warn("never answered HTTP; a Funnel port stays off until it does", "port", port, "waited", now.Sub(w.since).Round(time.Second))
+			}
 			continue
 		default:
-			slog.Warn("never answered HTTP; publishing anyway", "port", port, "waited", d.now().Sub(since).Round(time.Second))
+			slog.Warn("never answered HTTP; publishing anyway", "port", port, "waited", now.Sub(w.since).Round(time.Second))
 		}
 		delete(d.waiting, port)
 		keep = append(keep, port)
 	}
 	return keep
+}
+
+// probeDelay is how long to leave a port that has been silent for this long.
+func probeDelay(silent time.Duration) time.Duration {
+	if silent < probeBackoffAfter {
+		return 0
+	}
+	return min(silent/4, maxProbeInterval)
 }
 
 func (d *Daemon) waitedOut(since time.Time) bool {
