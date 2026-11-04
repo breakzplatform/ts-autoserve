@@ -587,6 +587,107 @@ func TestWithdrawRemovesTheService(t *testing.T) {
 	}
 }
 
+func handMadeService() *ipn.ServeConfig {
+	return &ipn.ServeConfig{Services: map[tailcfg.ServiceName]*ipn.ServiceConfig{
+		"svc:web": {
+			TCP: map[uint16]*ipn.TCPPortHandler{443: {HTTPS: true}},
+			Web: map[ipn.HostPort]*ipn.WebServerConfig{
+				"web.example-tailnet.ts.net:443": {Handlers: map[string]*ipn.HTTPHandler{"/": {Proxy: "http://127.0.0.1:9999"}}},
+			},
+		},
+	}}
+}
+
+func TestHandMadeServiceIsLeftAlone(t *testing.T) {
+	c, f := newClient(t)
+	f.set(t, handMadeService())
+	f.adverts = []string{"svc:web"}
+	c.Services = map[int]tailcfg.ServiceName{5173: "svc:web"}
+	ctx := context.Background()
+	want := handMadeService().Services["svc:web"]
+
+	if err := c.Publish(ctx, []int{5173}); err != nil {
+		t.Fatal(err)
+	}
+	sc := f.config(t)
+	if !reflect.DeepEqual(sc.Services["svc:web"], want) {
+		t.Errorf("Publish overwrote the service: %+v", sc.Services["svc:web"])
+	}
+	if sc.TCP[5173] == nil {
+		t.Error("the port itself should still be published")
+	}
+	if u, ok := c.ServiceURL(ctx, 5173); ok {
+		t.Errorf("ServiceURL = %q, but that name serves something else", u)
+	}
+
+	if err := c.Withdraw(ctx, []int{5173}); err != nil {
+		t.Fatal(err)
+	}
+	sc = f.config(t)
+	if !reflect.DeepEqual(sc.Services["svc:web"], want) {
+		t.Errorf("Withdraw removed the service: %+v", sc.Services)
+	}
+	if sc.TCP[5173] != nil {
+		t.Error("the port itself should be withdrawn")
+	}
+	if !reflect.DeepEqual(f.adverts, []string{"svc:web"}) {
+		t.Errorf("advertised %v, want the user's service kept", f.adverts)
+	}
+}
+
+// A later run, which never published the service itself, withdraws a stale port.
+func TestWithdrawInALaterRunStillTellsServicesApart(t *testing.T) {
+	c, f := newClient(t)
+	c.Services = map[int]tailcfg.ServiceName{5173: "svc:web"}
+	ctx := context.Background()
+	f.set(t, handMadeService())
+	f.adverts = []string{"svc:web"}
+	if err := c.Withdraw(ctx, []int{5173}); err != nil {
+		t.Fatal(err)
+	}
+	if f.config(t).Services["svc:web"] == nil || len(f.adverts) != 1 {
+		t.Fatalf("removed a hand-made service: %+v, adverts %v", f.config(t).Services, f.adverts)
+	}
+
+	// The service the daemon wrote itself still goes.
+	f.set(t, &ipn.ServeConfig{})
+	f.adverts = nil
+	if err := c.Publish(ctx, []int{5173}); err != nil {
+		t.Fatal(err)
+	}
+	next, _ := newClient(t)
+	next.lc = c.lc
+	next.Services = c.Services
+	if err := next.Withdraw(ctx, []int{5173}); err != nil {
+		t.Fatal(err)
+	}
+	if f.config(t).Services != nil || len(f.adverts) != 0 {
+		t.Fatalf("left the daemon's own service: %+v, adverts %v", f.config(t).Services, f.adverts)
+	}
+}
+
+func TestServiceAdvertisedByHandStaysAdvertised(t *testing.T) {
+	c, f := newClient(t)
+	f.adverts = []string{"svc:web"} // advertised, with nothing in the serve config yet
+	c.Services = map[int]tailcfg.ServiceName{5173: "svc:web"}
+	ctx := context.Background()
+	if err := c.Publish(ctx, []int{5173}); err != nil {
+		t.Fatal(err)
+	}
+	if f.config(t).Services["svc:web"] == nil {
+		t.Fatal("not served")
+	}
+	if err := c.Withdraw(ctx, []int{5173}); err != nil {
+		t.Fatal(err)
+	}
+	if f.config(t).Services != nil {
+		t.Error("the config this client wrote should go")
+	}
+	if !reflect.DeepEqual(f.adverts, []string{"svc:web"}) {
+		t.Errorf("advertised %v, want the user's advertisement kept", f.adverts)
+	}
+}
+
 func TestNoServicesMeansNoPrefsWrites(t *testing.T) {
 	c, f := newClient(t)
 	ctx := context.Background()

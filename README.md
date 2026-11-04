@@ -200,7 +200,11 @@ Whether this is worth it depends on your tailnet. What Services ask for:
 
 Without those, keep the default: the machine's name plus the port. A service
 can't also be a Funnel port. Only the services named in the config are
-advertised or withdrawn; ones you advertise yourself are left as they are.
+advertised or withdrawn; ones you advertise yourself are left as they are. If a
+name in `services` already serves something else, the daemon leaves it, logs a
+warning and publishes the port without it. The serve config doesn't say who made
+a service, so one set up by hand exactly as the daemon would write it, same name
+and same target, counts as the daemon's.
 
 ### Waiting for the server to answer
 
