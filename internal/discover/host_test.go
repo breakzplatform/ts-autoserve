@@ -52,6 +52,18 @@ func TestHostHidesDockerProxy(t *testing.T) {
 	}
 }
 
+func TestParseLsofPrefersTheSocketServeReaches(t *testing.T) {
+	header := "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n"
+	v4 := "node 10 dev 23u IPv4 0x1 0t0 TCP *:3000 (LISTEN)\n"
+	v6 := "other 20 dev 24u IPv6 0x2 0t0 TCP *:3000 (LISTEN)\n"
+	for _, out := range []string{header + v4 + v6, header + v6 + v4} {
+		ls := parseLsof([]byte(out))
+		if len(ls) != 1 || ls[0].PID != 10 {
+			t.Errorf("%q: %+v, want pid 10", out, ls)
+		}
+	}
+}
+
 func TestLocalPortAcceptsLocalBinds(t *testing.T) {
 	for _, addr := range []string{
 		"*:3000",

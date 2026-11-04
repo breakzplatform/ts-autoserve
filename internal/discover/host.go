@@ -54,6 +54,10 @@ func (Host) fromLsof(ctx context.Context) ([]Listener, error) {
 		}
 		return nil, fmt.Errorf("lsof: %w", err)
 	}
+	return parseLsof(out), nil
+}
+
+func parseLsof(out []byte) []Listener {
 	seen := map[int]Listener{}
 	for _, line := range strings.Split(string(out), "\n")[1:] {
 		f := strings.Fields(line)
@@ -64,13 +68,10 @@ func (Host) fromLsof(ctx context.Context) ([]Listener, error) {
 		if !ok {
 			continue
 		}
-		if _, dup := seen[port]; dup {
-			continue
-		}
 		pid, _ := strconv.Atoi(f[1])
-		seen[port] = Listener{Port: port, PID: pid, Proc: f[0], Source: "host"}
+		keep(seen, Listener{Port: port, PID: pid, Proc: f[0], Source: "host", viaIPv6: f[4] == "IPv6"})
 	}
-	return values(seen), nil
+	return values(seen)
 }
 
 // localPort accepts the address forms that 127.0.0.1:<port> reaches: wildcard

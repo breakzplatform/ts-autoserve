@@ -60,20 +60,41 @@ func TestParseSSFromDistros(t *testing.T) {
 
 func TestParseSSIPv6AndSharedSockets(t *testing.T) {
 	got := summary(parseSS(fixture(t, "handwritten/ss.txt")))
-	// 3000 is shared by two processes and named after the first; 5173 shows up
+	// 3000 is shared by two processes and named after the last; 5173 shows up
 	// twice and counts once. 4321 is bound to ::1 and 53 to 127.0.0.53, neither
 	// of which Serve's 127.0.0.1 reaches; the link-local bind on 9000 is not local.
-	want := "3000:node/812 5173:node/913"
+	want := "3000:node/813 5173:node/913"
 	if got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}
 }
 
-func TestParseSSPrefersTheSocketThatNamesItsProcess(t *testing.T) {
-	out := []byte("LISTEN 0 511 0.0.0.0:3000 0.0.0.0:*\n" +
-		`LISTEN 0 511 [::]:3000 [::]:* users:(("node",pid=812,fd=23))` + "\n")
-	if got, want := summary(parseSS(out)), "3000:node/812"; got != want {
+// Serve reaches the IPv4 socket, so that is the one whose process counts, even
+// when it cannot be named and the IPv6 one can.
+func TestParseSSPrefersTheSocketServeReaches(t *testing.T) {
+	v4 := "LISTEN 0 511 0.0.0.0:3000 0.0.0.0:*\n"
+	v6 := `LISTEN 0 511 [::]:3000 [::]:* users:(("node",pid=812,fd=23))` + "\n"
+	for _, out := range []string{v4 + v6, v6 + v4} {
+		if got, want := summary(parseSS([]byte(out))), "3000:/0"; got != want {
+			t.Errorf("%q: got %s, want %s", out, got, want)
+		}
+	}
+	// Of two IPv4 lines, the one that names its process.
+	named := `LISTEN 0 511 0.0.0.0:3000 0.0.0.0:* users:(("node",pid=812,fd=23))` + "\n"
+	if got, want := summary(parseSS([]byte(v4+named))), "3000:node/812"; got != want {
 		t.Errorf("got %s, want %s", got, want)
+	}
+}
+
+func TestParseSSCannotBeSpoofedByAProcessName(t *testing.T) {
+	// A process names itself with prctl(PR_SET_NAME), up to 15 bytes. It must not
+	// pass for pid 1, which could make it look spawned by something it was not.
+	for _, comm := range []string{`x",pid=1`, `",pid=1,fd=2`, `",pid=1,fd=2)`, `",pid=1,fd=2),(`, `x",pid=1,fd=2))`} {
+		out := []byte(`LISTEN 0 511 127.0.0.1:3000 0.0.0.0:* users:(("` + comm + `",pid=812,fd=23))` + "\n")
+		ls := parseSS(out)
+		if len(ls) != 1 || ls[0].PID != 812 {
+			t.Errorf("comm %q: %+v, want pid 812", comm, ls)
+		}
 	}
 }
 

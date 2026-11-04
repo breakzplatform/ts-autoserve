@@ -45,11 +45,14 @@ func (Host) fromSS(ctx context.Context) ([]Listener, error) {
 	return parseSS(out), nil
 }
 
-var ssProc = regexp.MustCompile(`users:\(\("([^"]+)",pid=(\d+)`)
+// ssProc reads the users column from its end, the only part a process cannot
+// write: everything before the last pid may be its own name, which it can set to
+// something that looks like another pid.
+var ssProc = regexp.MustCompile(`users:\(\("(.*)",pid=(\d+),fd=\d+\)\)\s*$`)
 
 // parseSS reads ss -lntpH output. The users column is absent for sockets of
 // other users unless ss runs as root; those come back with PID 0. A socket
-// shared by several processes (a forking server) is named after the first.
+// shared by several processes (a forking server) is named after the last.
 func parseSS(out []byte) []Listener {
 	seen := map[int]Listener{}
 	for _, line := range strings.Split(string(out), "\n") {
@@ -61,9 +64,12 @@ func parseSS(out []byte) []Listener {
 		if !ok {
 			continue
 		}
-		l := Listener{Port: port, Source: "host"}
+		l := Listener{Port: port, Source: "host", viaIPv6: strings.HasPrefix(f[3], "[") && !strings.Contains(f[3], "ffff")}
 		if m := ssProc.FindStringSubmatch(line); m != nil {
 			l.Proc = m[1]
+			if i := strings.LastIndex(l.Proc, `,("`); i >= 0 {
+				l.Proc = l.Proc[i+3:]
+			}
 			l.PID, _ = strconv.Atoi(m[2])
 		}
 		keep(seen, l)
@@ -72,10 +78,17 @@ func parseSS(out []byte) []Listener {
 }
 
 // keep records l unless the port is already known. One port often shows up
-// twice, as an IPv4 and an IPv6 socket; the one that names its process wins.
+// twice, as an IPv4 and an IPv6 socket. Serve dials 127.0.0.1, so the IPv4 one is
+// the server it reaches, named or not; otherwise the one that names its process
+// wins.
 func keep(seen map[int]Listener, l Listener) {
-	if prev, dup := seen[l.Port]; dup && (prev.PID != 0 || l.PID == 0) {
-		return
+	if prev, dup := seen[l.Port]; dup {
+		if prev.viaIPv6 == l.viaIPv6 && (prev.PID != 0 || l.PID == 0) {
+			return
+		}
+		if prev.viaIPv6 != l.viaIPv6 && l.viaIPv6 {
+			return
+		}
 	}
 	seen[l.Port] = l
 }
@@ -91,7 +104,7 @@ const tcpListen = "0A"
 // order is the byte order the kernel printed addresses in, the host's own;
 // tests pass it explicitly so fixtures captured on x86 read the same anywhere.
 func fromProc(root string, order binary.ByteOrder) ([]Listener, error) {
-	sockets := map[uint64]int{} // inode -> port
+	sockets := map[uint64]procSocket{}
 	for _, name := range []string{"tcp", "tcp6"} {
 		data, err := os.ReadFile(filepath.Join(root, "net", name))
 		if err != nil {
@@ -102,15 +115,15 @@ func fromProc(root string, order binary.ByteOrder) ([]Listener, error) {
 		}
 		for _, s := range parseProcNet(data, order) {
 			if _, dup := sockets[s.inode]; !dup {
-				sockets[s.inode] = s.port
+				sockets[s.inode] = s
 			}
 		}
 	}
 
 	owners := socketOwners(root, sockets)
 	seen := map[int]Listener{}
-	for inode, port := range sockets {
-		l := Listener{Port: port, Source: "host"}
+	for inode, s := range sockets {
+		l := Listener{Port: s.port, Source: "host", viaIPv6: s.ipv6}
 		if pid, ok := owners[inode]; ok {
 			l.PID = pid
 			l.Proc = procName(root, pid)
@@ -123,6 +136,7 @@ func fromProc(root string, order binary.ByteOrder) ([]Listener, error) {
 type procSocket struct {
 	port  int
 	inode uint64
+	ipv6  bool
 }
 
 // parseProcNet reads /proc/net/tcp or tcp6 and returns the listening sockets
@@ -150,7 +164,8 @@ func parseProcNet(data []byte, order binary.ByteOrder) []procSocket {
 		if err != nil || inode == 0 {
 			continue
 		}
-		out = append(out, procSocket{port: port, inode: inode})
+		ip := addr.Addr()
+		out = append(out, procSocket{port: port, inode: inode, ipv6: ip.Is6() && !ip.Is4In6()})
 	}
 	return out
 }
@@ -181,7 +196,7 @@ func procAddr(s string, order binary.ByteOrder) (netip.AddrPort, bool) {
 
 // socketOwners finds which process holds each socket inode, by reading the
 // fd links under /proc/<pid>/fd. Processes it may not look into are skipped.
-func socketOwners(root string, sockets map[uint64]int) map[uint64]int {
+func socketOwners(root string, sockets map[uint64]procSocket) map[uint64]int {
 	owners := map[uint64]int{}
 	if len(sockets) == 0 {
 		return owners

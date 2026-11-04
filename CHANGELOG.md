@@ -65,9 +65,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- When `ss` lists a port twice, once for IPv4 and once for IPv6, the socket that
-  names its process wins, so `status` and the notification no longer lose the
-  process name depending on the order `ss` printed them in.
+- When a port is listed twice, once for IPv4 and once for IPv6, the IPv4 socket
+  counts, because that is the server Serve reaches. Between two sockets of one
+  family, the one that names its process wins. The result no longer depends on
+  the order `ss` or `lsof` printed them in.
+- A process can no longer pass for another PID by naming itself like the `ss`
+  output (`x",pid=1`).
 
 ## [0.2.1] - 2026-11-06
 

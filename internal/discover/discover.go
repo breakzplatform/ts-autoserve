@@ -25,6 +25,8 @@ type Listener struct {
 	// matters because the same port also shows up on the host, held by
 	// Docker's proxy process.
 	Skip bool
+
+	viaIPv6 bool // an IPv6 socket, which loses to an IPv4 one on the same port
 }
 
 // dockerProxies are the processes that hold a container's published port on the
