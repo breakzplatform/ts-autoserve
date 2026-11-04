@@ -12,7 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Docker containers. When Docker's socket is there, the ports running
   containers publish are read from the Docker Engine API and published like host
   ports, under the container's name. Docker's event stream wakes the daemon when
-  a container starts or stops; without it, containers are listed on every poll.
+  a container starts or stops, and containers are listed again at least once a
+  minute; without it, they are listed on every poll.
   Ports bound to all interfaces or to 127.0.0.1 count, a port range counts port
   by port, and a host-network container is found through the host. A port
   Docker's proxy also holds on the host is published once. The label

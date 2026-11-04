@@ -315,6 +315,51 @@ func TestDockerListsEveryTimeWithoutEvents(t *testing.T) {
 	}
 }
 
+// A dockerd wedged with its events stream open sends nothing, which looks just
+// like nothing happening. The cache only lasts so long on that word.
+func TestDockerCacheGoesStaleWithoutEvents(t *testing.T) {
+	eng := newFakeEngine(t, []byte(`[{"Names":["/web"],"State":"running","Ports":[{"IP":"0.0.0.0","PublicPort":3000,"Type":"tcp"}]}]`))
+	d := NewDocker(eng.socket)
+	now := time.Unix(1_000_000, 0)
+	var clock sync.Mutex
+	d.now = func() time.Time {
+		clock.Lock()
+		defer clock.Unlock()
+		return now
+	}
+	advance := func(by time.Duration) {
+		clock.Lock()
+		now = now.Add(by)
+		clock.Unlock()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	changed := d.Watch(ctx)
+	waitFor(t, eng.connected, "the events stream")
+	waitFor(t, changed, "the first wake-up")
+	if _, err := d.Listeners(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lists := eng.listCalls()
+
+	advance(cacheMaxAge - time.Second)
+	if _, err := d.Listeners(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := eng.listCalls(); got != lists {
+		t.Fatalf("listed %d more times before the cache aged out", got-lists)
+	}
+
+	advance(2 * time.Second)
+	eng.setList(`{"message":"not json a list can be read from`)
+	if _, err := d.Listeners(ctx); err == nil {
+		t.Fatal("answered from a stale cache instead of asking the engine")
+	}
+	if got := eng.listCalls(); got != lists+1 {
+		t.Fatalf("listed %d more times, want 1", got-lists)
+	}
+}
+
 func TestDockerFallsBackToListingWhenTheStreamDrops(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -31,17 +31,20 @@ const SkipLabel = "ts-autoserve.skip"
 //
 // Watch keeps an events stream open; while it is connected, Listeners answers
 // from the last list and only asks the API again after a container started,
-// stopped, or changed. Without the stream it lists containers on every call.
+// stopped, or changed, or once the list is cacheMaxAge old. Without the stream
+// it lists containers on every call.
 type Docker struct {
 	Socket string
 
 	client *http.Client
+	now    func() time.Time
 
 	mu        sync.Mutex
 	watching  bool       // the events stream is connected
 	gen       uint64     // bumped by every container event
 	cached    []Listener // the last list, valid while watching and gen matches
 	cachedGen uint64
+	cachedAt  time.Time
 	haveCache bool
 }
 
@@ -49,6 +52,7 @@ type Docker struct {
 func NewDocker(socket string) *Docker {
 	return &Docker{
 		Socket: socket,
+		now:    time.Now,
 		client: &http.Client{Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				var d net.Dialer
@@ -60,13 +64,18 @@ func NewDocker(socket string) *Docker {
 
 func (*Docker) Name() string { return DockerSource }
 
+// cacheMaxAge is how long a quiet events stream is taken to mean nothing changed.
+// A wedged dockerd keeps the stream open and silent; asking again turns that into
+// a failed source, whose ports go after the grace period.
+const cacheMaxAge = time.Minute
+
 // apiTimeout bounds one request that is not the events stream.
 const apiTimeout = 10 * time.Second
 
 // Listeners lists the ports published by running containers.
 func (d *Docker) Listeners(ctx context.Context) ([]Listener, error) {
 	d.mu.Lock()
-	if d.watching && d.haveCache && d.cachedGen == d.gen {
+	if d.watching && d.haveCache && d.cachedGen == d.gen && d.now().Sub(d.cachedAt) < cacheMaxAge {
 		out := append([]Listener(nil), d.cached...)
 		d.mu.Unlock()
 		return out, nil
@@ -81,7 +90,7 @@ func (d *Docker) Listeners(ctx context.Context) ([]Listener, error) {
 	ls := containerListeners(cs)
 
 	d.mu.Lock()
-	d.cached, d.cachedGen, d.haveCache = ls, gen, true
+	d.cached, d.cachedGen, d.cachedAt, d.haveCache = ls, gen, d.now(), true
 	d.mu.Unlock()
 	return append([]Listener(nil), ls...), nil
 }
