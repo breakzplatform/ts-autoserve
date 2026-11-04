@@ -61,8 +61,9 @@ func TestParseSSFromDistros(t *testing.T) {
 func TestParseSSIPv6AndSharedSockets(t *testing.T) {
 	got := summary(parseSS(fixture(t, "handwritten/ss.txt")))
 	// 3000 is shared by two processes and named after the first; 5173 shows up
-	// twice and counts once; the link-local bind on 9000 is not local.
-	want := "53:/0 3000:node/812 4321:node/914 5173:node/913"
+	// twice and counts once. 4321 is bound to ::1 and 53 to 127.0.0.53, neither
+	// of which Serve's 127.0.0.1 reaches; the link-local bind on 9000 is not local.
+	want := "3000:node/812 5173:node/913"
 	if got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}
@@ -102,9 +103,9 @@ func TestParseProcNetIPv6(t *testing.T) {
 	for _, s := range socks {
 		got[s.port] = s.inode
 	}
-	// [::]:3000, [::1]:4321 and [::ffff:127.0.0.1]:8081 listen locally;
-	// [fe80::1]:9001 does not, and the ::1:3000 row is a connection.
-	want := map[int]uint64{3000: 20001, 4321: 20002, 8081: 20003}
+	// [::]:3000 and [::ffff:127.0.0.1]:8081 are reached through 127.0.0.1;
+	// [::1]:4321 and [fe80::1]:9001 are not, and the ::1:3000 row is a connection.
+	want := map[int]uint64{3000: 20001, 8081: 20003}
 	if len(got) != len(want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}

@@ -15,8 +15,9 @@ import (
 // Host reads listening TCP sockets from the OS: lsof on macOS/BSD, ss on Linux
 // (or /proc, where there is no ss).
 //
-// Only loopback and wildcard binds count. A server bound to one LAN address is
-// deliberately not ours to publish.
+// Only binds Serve can reach count: it forwards to 127.0.0.1, so that address and
+// wildcards. A server bound to one LAN address is deliberately not ours to
+// publish, and one bound only to ::1 would be published broken.
 type Host struct {
 	// HideDockerProxy leaves out Docker's proxy processes, for when Docker is in
 	// use but its socket was not found: nothing can say whether the container
@@ -72,10 +73,12 @@ func (Host) fromLsof(ctx context.Context) ([]Listener, error) {
 	return values(seen), nil
 }
 
-// localPort accepts the address forms that mean "reachable on this machine":
-// wildcard (*:3000, 0.0.0.0:3000, [::]:3000) and loopback (127.0.0.1, [::1]).
-// The parsing is left to the standard library, so an IPv6 address carrying an
-// interface zone -- [::1%lo0], which macOS lsof writes -- still counts.
+// localPort accepts the address forms that 127.0.0.1:<port> reaches: wildcard
+// (*:3000, 0.0.0.0:3000, [::]:3000) and 127.0.0.1 itself. Other loopback addresses
+// (::1, 127.0.1.1) do not answer there. [::] assumes the usual dual-stack socket;
+// with bindv6only set it would not answer either, and the readiness probe has the
+// last word on that. The parsing is left to the standard library, so an IPv6 address carrying an
+// interface zone, which macOS lsof writes, still parses.
 func localPort(addr string) (int, bool) {
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -96,9 +99,9 @@ func localPort(addr string) (int, bool) {
 	if err != nil {
 		return 0, false
 	}
-	// Unmap first, so ::ffff:127.0.0.1 answers IsLoopback.
+	// Unmap first, so ::ffff:127.0.0.1 counts as 127.0.0.1.
 	ip = ip.Unmap()
-	if !ip.IsLoopback() && !ip.IsUnspecified() {
+	if ip != netip.AddrFrom4([4]byte{127, 0, 0, 1}) && !ip.IsUnspecified() {
 		return 0, false
 	}
 	return port, true

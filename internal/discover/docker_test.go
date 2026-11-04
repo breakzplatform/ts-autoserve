@@ -188,10 +188,10 @@ func TestDockerBindRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// One listener for the port listed twice (IPv4 and IPv6); loopback and no
-	// address count; LAN and tailnet addresses, an exposed-only port and a
-	// paused container do not.
-	want := "3000:both 4000:v6loop 6000:noaddr"
+	// One listener for the port listed twice (IPv4 and IPv6); no address counts;
+	// IPv6 loopback, LAN and tailnet addresses, an exposed-only port and a paused
+	// container do not.
+	want := "3000:both 6000:noaddr"
 	if got := dockerSummary(ls); got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}

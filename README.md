@@ -87,10 +87,10 @@ available, it lists the containers on every poll instead.
 
 Which container ports count:
 
-- **Published on all interfaces or on loopback.** `-p 3000:80` and
-  `-p 127.0.0.1:3000:80` count; `-p 192.168.1.20:3000:80` doesn't. Serve forwards
-  to `127.0.0.1`, and a port bound to one LAN address doesn't answer there. It's
-  the same rule host servers follow.
+- **Published on all interfaces or on `127.0.0.1`.** `-p 3000:80` and
+  `-p 127.0.0.1:3000:80` count; `-p 192.168.1.20:3000:80` and `-p [::1]:3000:80`
+  don't. Serve forwards to `127.0.0.1`, and a port bound to one other address
+  doesn't answer there. It's the same rule host servers follow.
 - **Each port of a range on its own.** `-p 8000-8002:8000-8002` is three ports,
   each published, notified and withdrawn separately.
 - **TCP only.** UDP ports and ports a container only exposes (`EXPOSE`, no `-p`)
@@ -210,6 +210,11 @@ until then. So before publishing a new port, the daemon sends it one plain
 `ready_timeout` (2 seconds) for a reply. Any reply counts, a 404 or a 403
 included. A port that doesn't answer stays unpublished and is asked again on
 the next poll; its notification goes out once it's published.
+
+A server bound only to `::1` isn't published at all: Serve forwards to
+`127.0.0.1`, which it doesn't answer, so the URL could never work. Some dev
+servers do that when told to listen on `localhost`; bind to `127.0.0.1` or to all
+interfaces instead (`vite --host 127.0.0.1`).
 
 A poll asks at most 16 ports, the ones asked longest ago first, so it never waits
 longer than one `ready_timeout`. A port that stays silent is asked on every poll

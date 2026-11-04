@@ -2,7 +2,6 @@ package discover
 
 import (
 	"context"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,11 +35,6 @@ func TestHostHidesDockerProxy(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("needs sh")
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
 	dir := t.TempDir()
 	script := "#!/bin/sh\necho 'LISTEN 0 4096 0.0.0.0:3000 0.0.0.0:* users:((\"docker-proxy\",pid=9,fd=4))'\n"
 	if err := os.WriteFile(filepath.Join(dir, "ss"), []byte(script), 0o755); err != nil {
@@ -64,9 +58,7 @@ func TestLocalPortAcceptsLocalBinds(t *testing.T) {
 		"0.0.0.0:3000",
 		"[::]:3000",
 		"127.0.0.1:5173",
-		"127.0.1.1:5173",
-		"[::1]:5173",
-		"[::1%lo0]:5173", // macOS lsof appends the interface zone
+		"[::%lo0]:5173", // macOS lsof appends the interface zone
 		"[::ffff:127.0.0.1]:8080",
 		"localhost:8080",
 	} {
@@ -79,6 +71,9 @@ func TestLocalPortAcceptsLocalBinds(t *testing.T) {
 func TestLocalPortRejectsOtherBinds(t *testing.T) {
 	for _, addr := range []string{
 		"192.168.1.20:3000", // one LAN address: not ours to publish
+		"[::1]:5173",        // Serve dials 127.0.0.1, which this does not answer
+		"[::1%lo0]:5173",
+		"127.0.1.1:5173",
 		"[fe80::1%en0]:3000",
 		"127.0.0.1:0",
 		"127.0.0.1:70000",

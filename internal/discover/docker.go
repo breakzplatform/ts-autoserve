@@ -154,9 +154,9 @@ type containerPort struct {
 //     (PublicPort set). A port range (-p 8000-8005:8000-8005) is listed by the
 //     API one port at a time, so each port is its own listener.
 //   - A port counts when Serve's 127.0.0.1:<port> reaches it: published on
-//     every interface (0.0.0.0, ::, or no address) or on loopback. One bound to
-//     a single LAN address (-p 192.168.1.20:3000:80) is left out, as a host
-//     server bound that way is.
+//     every interface (0.0.0.0, ::, or no address) or on 127.0.0.1. One bound
+//     to a single other address (-p 192.168.1.20:3000:80, -p [::1]:3000:80) is
+//     left out, as a host server bound that way is.
 //   - A host-network container publishes nothing through Docker; its server
 //     listens on the host itself, and the host source finds it.
 //   - A container labelled ts-autoserve.skip=true still reports its ports, as

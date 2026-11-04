@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   containers publish are read from the Docker Engine API and published like host
   ports, under the container's name. Docker's event stream wakes the daemon when
   a container starts or stops; without it, containers are listed on every poll.
-  Ports bound to all interfaces or to loopback count, a port range counts port
+  Ports bound to all interfaces or to 127.0.0.1 count, a port range counts port
   by port, and a host-network container is found through the host. A port
   Docker's proxy also holds on the host is published once. The label
   `ts-autoserve.skip=true` keeps a container off the tailnet. The `docker`
@@ -56,6 +56,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `status` names where each process was found: `"source": "host"` or
   `"docker"` in `-json`, and `container <name>` in the text. The field is new,
   so the schema stays at version 1.
+
+### Changed
+
+- A server bound only to `::1` or to another loopback address such as
+  `127.0.1.1` is no longer published. Serve forwards to `127.0.0.1`, so the URL
+  could never work. Bind to `127.0.0.1` or to all interfaces.
 
 ### Fixed
 
