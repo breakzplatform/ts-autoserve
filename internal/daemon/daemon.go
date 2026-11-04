@@ -197,7 +197,11 @@ func (d *Daemon) reclaim(ctx context.Context) error {
 		stale = append(stale, port)
 	}
 	if err := d.refresh(ctx); err != nil {
-		slog.Warn("cannot rewrite re-adopted mappings", "err", err)
+		// Each may still carry the Funnel flag of the last run's config.
+		slog.Error("cannot rewrite re-adopted mappings; withdrawing them until that works", "err", err)
+		for _, e := range d.owned {
+			e.unconfirmed = true
+		}
 	}
 	sort.Ints(stale)
 	if len(stale) > 0 {
@@ -206,7 +210,10 @@ func (d *Daemon) reclaim(ctx context.Context) error {
 			return nil
 		}
 		if err := d.Pub.Withdraw(ctx, stale); err != nil {
-			slog.Warn("withdraw failed", "ports", stale, "err", err)
+			slog.Error("withdraw failed; trying again on the next poll", "ports", stale, "err", err)
+			for _, port := range stale {
+				d.owned[port] = &entry{unconfirmed: true}
+			}
 		} else {
 			slog.Info("withdrew stale mappings", "ports", stale)
 		}

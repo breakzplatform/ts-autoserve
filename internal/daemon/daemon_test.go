@@ -460,6 +460,66 @@ func TestStateIsRewrittenAfterAFailedWrite(t *testing.T) {
 	}
 }
 
+func TestFailedStaleWithdrawIsNotForgotten(t *testing.T) {
+	ctx := context.Background()
+	src := &fakeSource{}
+	pub := newFakePub()
+	pub.published[8443], pub.public[8443] = true, true
+	pub.withdrawErr = fmt.Errorf("tailscaled busy")
+	store := &fakeStore{ports: []int{8443}}
+	d := New(testConfig(t), []discover.Source{src}, pub, nil)
+	d.Store = store
+	if err := d.reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.saved) != 1 || store.saved[0] != 8443 {
+		t.Fatalf("state = %v, want 8443 kept while it is still up", store.saved)
+	}
+	pub.withdrawErr = nil
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pub.published[8443] || pub.public[8443] {
+		t.Fatal("the failed withdraw was not tried again")
+	}
+	if len(store.saved) != 0 {
+		t.Errorf("state = %v, want empty", store.saved)
+	}
+}
+
+func TestFailedRefreshDoesNotLeaveTheOldFunnelFlag(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg.Mode = config.ModeAll
+	cfg.Range, _ = portset.Parse([]string{"8443"})
+	src := &fakeSource{ports: []int{8443}}
+	pub := newFakePub()
+	pub.published[8443], pub.public[8443] = true, true // funnel_ports no longer lists it
+	pub.failPort = 8443
+	pub.withdrawErr = fmt.Errorf("tailscaled busy")
+	d := New(cfg, []discover.Source{src}, pub, nil)
+	d.Store = &fakeStore{ports: []int{8443}}
+	if err := d.reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !pub.public[8443] {
+		t.Fatal("test setup: every write should still be failing")
+	}
+	pub.failPort, pub.withdrawErr = 0, nil
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pub.public[8443] {
+		t.Fatal("the failed refresh was never retried: still public")
+	}
+	if !pub.published[8443] {
+		t.Error("a wanted port should be back on the tailnet")
+	}
+}
+
 func TestReclaimDropsOurStaleMappingsAndReAdoptsOurLiveOnes(t *testing.T) {
 	cfg := testConfig(t)
 	src := &fakeSource{ports: []int{3000}}
