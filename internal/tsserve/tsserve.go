@@ -9,7 +9,9 @@ package tsserve
 import (
 	"context"
 	"fmt"
+	"net"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/breakzplatform/ts-autoserve/internal/status"
@@ -128,7 +130,7 @@ func (c *Client) Publish(ctx context.Context, ports []int) error {
 			}
 			sc.AllowFunnel[hp] = true
 		} else {
-			delete(sc.AllowFunnel, hp)
+			closeFunnel(sc, port)
 		}
 		if svc, ok := c.Services[port]; ok {
 			if sc.Services == nil {
@@ -219,7 +221,7 @@ func (c *Client) Withdraw(ctx context.Context, ports []int) error {
 	err := c.mutate(ctx, ports, func(sc *ipn.ServeConfig, hp ipn.HostPort, port int) {
 		delete(sc.TCP, uint16(port))
 		delete(sc.Web, hp)
-		delete(sc.AllowFunnel, hp)
+		closeFunnel(sc, port)
 		if svc, ok := c.Services[port]; ok {
 			delete(sc.Services, svc)
 		}
@@ -228,6 +230,51 @@ func (c *Client) Withdraw(ctx context.Context, ports []int) error {
 		return err
 	}
 	return c.advertise(ctx, nil, c.servicesOf(ports))
+}
+
+// closeFunnel matches on the port alone: an entry written under an earlier name
+// of this node is just as public.
+func closeFunnel(sc *ipn.ServeConfig, port int) {
+	for hp := range sc.AllowFunnel {
+		if p, ok := funnelPort(hp); ok && p == port {
+			delete(sc.AllowFunnel, hp)
+		}
+	}
+}
+
+func funnelPort(hp ipn.HostPort) (int, bool) {
+	_, s, err := net.SplitHostPort(string(hp))
+	if err != nil {
+		return 0, false
+	}
+	port, err := strconv.Atoi(s)
+	return port, err == nil
+}
+
+// Funnelled reports the ports the serve config opens to the internet.
+func (c *Client) Funnelled(ctx context.Context) (map[int]bool, error) {
+	sc, err := c.lc.GetServeConfig(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("get serve config: %w", err)
+	}
+	out := map[int]bool{}
+	if sc == nil {
+		return out, nil
+	}
+	for hp, open := range sc.AllowFunnel {
+		if port, ok := funnelPort(hp); ok && open {
+			out[port] = true
+		}
+	}
+	return out, nil
+}
+
+// CloseFunnel takes these ports off the internet. Their mappings stay, reachable
+// from the tailnet.
+func (c *Client) CloseFunnel(ctx context.Context, ports []int) error {
+	return c.mutate(ctx, ports, func(sc *ipn.ServeConfig, _ ipn.HostPort, port int) {
+		closeFunnel(sc, port)
+	})
 }
 
 // Published reports the ports this node currently serves over HTTPS.

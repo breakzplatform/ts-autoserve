@@ -38,7 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   if not; it logs a warning per port, the "up" notification says the URL is
   public, and `status` shows `public` (`"funnel"` in `-json`). A mapping
   re-adopted after the list changed is written again, so a port taken off the
-  list stops being public.
+  list stops being public. At startup the daemon also reads the real Funnel
+  state from the serve config: a public port with no readable record of who
+  opened it has Funnel turned off, and one the state file shows is not the
+  daemon's is left alone; either way a `warning` notification names the port.
 - `services`: a port can also get its own MagicDNS name through Tailscale
   Services (beta). `"5173": web` serves it at `https://web.<tailnet>.ts.net/`
   while it is published and advertises `svc:web` in the meantime. Services must

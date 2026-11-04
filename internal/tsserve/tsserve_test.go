@@ -427,6 +427,54 @@ func TestWithdrawClosesFunnel(t *testing.T) {
 	}
 }
 
+func TestFunnelledReadsTheConfig(t *testing.T) {
+	c, f := newClient(t)
+	ctx := context.Background()
+	got, err := c.Funnelled(ctx)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("empty config: %v, %v", got, err)
+	}
+	f.set(t, &ipn.ServeConfig{AllowFunnel: map[ipn.HostPort]bool{
+		hp("8443"):                      true,
+		hp("443"):                       false,
+		"old-name.example.ts.net:10000": true,
+		"not-a-host-port":               true,
+	}})
+	got, err = c.Funnelled(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[int]bool{8443: true, 10000: true}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("Funnelled = %v, want %v", got, want)
+	}
+	f.deny = true
+	if _, err := c.Funnelled(ctx); err == nil {
+		t.Fatal("want an error when the config cannot be read")
+	}
+}
+
+func TestCloseFunnelKeepsTheMapping(t *testing.T) {
+	c, f := newClient(t)
+	ctx := context.Background()
+	c.Funnel = map[int]bool{8443: true, 10000: true}
+	if err := c.Publish(ctx, []int{8443, 10000}); err != nil {
+		t.Fatal(err)
+	}
+	sc := f.config(t)
+	sc.AllowFunnel["old-name.example.ts.net:8443"] = true
+	f.set(t, sc)
+	if err := c.CloseFunnel(ctx, []int{8443}); err != nil {
+		t.Fatal(err)
+	}
+	sc = f.config(t)
+	if want := map[ipn.HostPort]bool{hp("10000"): true}; !reflect.DeepEqual(sc.AllowFunnel, want) {
+		t.Errorf("AllowFunnel = %v, want %v", sc.AllowFunnel, want)
+	}
+	if sc.TCP[8443] == nil || sc.Web[hp("8443")] == nil {
+		t.Errorf("the mapping went too: %+v", sc)
+	}
+}
+
 func TestServingReportsFunnel(t *testing.T) {
 	c, _ := newClient(t)
 	c.Funnel = map[int]bool{443: true}

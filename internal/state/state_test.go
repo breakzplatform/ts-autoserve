@@ -1,6 +1,7 @@
 package state
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -10,8 +11,8 @@ func TestRoundTrip(t *testing.T) {
 	s := New(filepath.Join(t.TempDir(), "sub", "state.json"))
 
 	got, err := s.Load()
-	if err != nil {
-		t.Fatalf("Load on a first run: %v", err)
+	if !errors.Is(err, ErrNoRecord) {
+		t.Fatalf("Load on a first run: %v, want ErrNoRecord", err)
 	}
 	if len(got) != 0 {
 		t.Fatalf("Load = %v, want empty on a first run", got)

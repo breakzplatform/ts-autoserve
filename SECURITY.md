@@ -17,6 +17,25 @@ anyone who has the URL, with no login: Tailscale adds TLS, not authentication.
 The daemon logs a warning for each one at startup, and its "up" notification
 says it is public.
 
+When anything is uncertain, a port ends up not public. The daemon writes a port
+to its state file before publishing it, and publishes nothing while it can't. A
+publish or withdraw that fails is rolled back and retried until it works. At
+startup it reads the real Funnel state from the serve config:
+
+| Public port at startup | What happens |
+|---|---|
+| In the state file, server running, in `funnel_ports` | stays public |
+| In the state file, no longer in `funnel_ports` | rewritten tailnet-only |
+| In the state file, server stopped | withdrawn |
+| Not in a readable state file | yours: left alone, with a warning naming it |
+| No readable state file, in `funnel_ports`, server running | adopted, stays public, with a warning naming it |
+| No readable state file, in `funnel_ports`, server stopped | withdrawn, with a warning naming it |
+| No readable state file, not in `funnel_ports` | Funnel off, tailnet mapping kept, with a warning naming it |
+
+A first run and a deleted state file look the same, so the last row also applies
+to a Funnel you opened by hand before the first run. It costs one `tailscale
+funnel` to reopen, and a mapping you open after that is left alone.
+
 ## The main risks
 
 ### 1. Publishing something that is not a dev server

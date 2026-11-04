@@ -24,7 +24,7 @@ import (
 
 // Event is one change worth telling the user about.
 type Event struct {
-	Kind   string `json:"kind"` // "up", "down" or "start"
+	Kind   string `json:"kind"` // "up", "down", "start" or "warning"
 	Port   int    `json:"port"`
 	URL    string `json:"url,omitempty"`
 	Proc   string `json:"proc,omitempty"`
@@ -96,7 +96,7 @@ func (t *telegram) Notify(ctx context.Context, ev Event) error {
 		"text":    {ev.Text},
 	}
 	// Withdrawals are housekeeping: deliver them without buzzing the phone.
-	if ev.Kind != "up" {
+	if ev.Kind != "up" && ev.Kind != "warning" {
 		form.Set("disable_notification", "true")
 	}
 	endpoint := t.endpoint

@@ -3,8 +3,10 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"sort"
 	"sync"
@@ -14,6 +16,7 @@ import (
 	"github.com/breakzplatform/ts-autoserve/internal/config"
 	"github.com/breakzplatform/ts-autoserve/internal/discover"
 	"github.com/breakzplatform/ts-autoserve/internal/notify"
+	"github.com/breakzplatform/ts-autoserve/internal/state"
 )
 
 // Publisher is the part of the tailnet client the daemon needs.
@@ -21,6 +24,11 @@ type Publisher interface {
 	Publish(ctx context.Context, ports []int) error
 	Withdraw(ctx context.Context, ports []int) error
 	Published(ctx context.Context) (map[int]bool, error)
+	// Funnelled reports the ports the serve config opens to the internet,
+	// whatever made them so.
+	Funnelled(ctx context.Context) (map[int]bool, error)
+	// CloseFunnel takes these ports off the internet and leaves their mappings.
+	CloseFunnel(ctx context.Context, ports []int) error
 	URL(ctx context.Context, port int) (string, error)
 }
 
@@ -31,9 +39,10 @@ type ServiceNamer interface {
 }
 
 // Store remembers the ports this daemon published, so a later run can tell
-// them from the mappings the user made. A nil Store means no memory, and the
-// daemon then withdraws nothing it finds at startup.
+// them from the mappings the user made. A nil Store means no memory, the same
+// as a state file that cannot be read.
 type Store interface {
+	// Load returns state.ErrNoRecord when there is nothing to read.
 	Load() (map[int]bool, error)
 	Save(ports []int) error
 }
@@ -62,6 +71,7 @@ type Daemon struct {
 	foreign  map[int]bool       // published by someone else: never ours to touch
 	waiting  map[int]time.Time  // listening but not answering yet, since when
 	failing  map[string]bool    // sources whose last answer was an error
+	closing  map[int]bool       // foreign, public, and Funnel not off yet
 	now      func() time.Time
 	started  bool
 	dirty    bool // owned changed since the state file was last written
@@ -97,8 +107,17 @@ func New(cfg config.Config, srcs []discover.Source, pub Publisher, ns []notify.N
 		foreign:   map[int]bool{},
 		waiting:   map[int]time.Time{},
 		failing:   map[string]bool{},
+		closing:   map[int]bool{},
 		now:       time.Now,
 	}
+}
+
+// Once runs a single pass: the startup cleanup and one poll.
+func (d *Daemon) Once(ctx context.Context) error {
+	if err := d.reclaim(ctx); err != nil {
+		return err
+	}
+	return d.Poll(ctx)
 }
 
 // Run polls until the context is cancelled, then withdraws what it published.
@@ -163,33 +182,53 @@ func (d *Daemon) watch(ctx context.Context) <-chan struct{} {
 // often stopped at the moment this daemon starts, so "nothing is listening on
 // it" says nothing about who put it there. Those are remembered as foreign:
 // never published over, never withdrawn.
+//
+// A port open to the internet is held to more. Ports are written down before
+// they are published, so with a readable state file a public mapping it does
+// not name is really the user's: it stays, with a warning naming it. With no
+// readable file nothing shows who made it, and being wrong in that direction
+// is the expensive one, so it stops being public unless funnel_ports asks for
+// it: Funnel goes off, the tailnet mapping stays, and the owner is told.
 func (d *Daemon) reclaim(ctx context.Context) error {
 	published, err := d.Pub.Published(ctx)
 	if err != nil {
 		return err
 	}
-	mine, err := d.remembered()
+	public, err := d.Pub.Funnelled(ctx)
 	if err != nil {
-		// The state file is the only record of what is ours. Without it,
-		// withdrawing nothing is the safe way to be wrong.
-		slog.Warn("cannot read state; leaving every existing mapping alone", "err", err)
-		mine = nil
+		return err
+	}
+	mine, err := d.remembered()
+	recorded := err == nil && d.Store != nil
+	if err != nil && !errors.Is(err, state.ErrNoRecord) {
+		slog.Warn("cannot read state; no mapping found now can be shown to be this daemon's", "err", err)
 	}
 	listening, err := d.listening(ctx)
 	if err != nil {
 		return err
 	}
 
-	var stale []int
-	for port := range published {
-		if !mine[port] {
+	found := maps.Clone(published)
+	maps.Copy(found, public) // a Funnel flag can outlive its HTTPS mapping
+	var stale, unclaimed []int
+	for port := range found {
+		if !mine[port] && (recorded || !public[port] || !d.Cfg.Funnel[port]) {
 			d.foreign[port] = true
+			switch {
+			case public[port] && recorded:
+				d.warn(ctx, port, fmt.Sprintf("port %d is open to the PUBLIC INTERNET through Funnel on a mapping ts-autoserve did not create, so it is left as it is. To close it: tailscale funnel --https=%d off", port, port))
+			case public[port]:
+				unclaimed = append(unclaimed, port)
+			}
 			continue
+		}
+		if !mine[port] {
+			d.warn(ctx, port, fmt.Sprintf("port %d is open to the PUBLIC INTERNET through Funnel, and with no readable state file nothing shows who opened it. funnel_ports lists it, so ts-autoserve takes it over: it stays public while its server runs, and goes when the server stops.", port))
 		}
 		// Ours. Keep it only if it still has a server and the config still
 		// wants that port published: an exclusion added since the last run
 		// takes effect now rather than whenever the server happens to stop.
-		if l, ok := listening[port]; ok && d.wanted(l) {
+		if l, ok := listening[port]; ok && published[port] && d.wanted(l) {
 			d.owned[port] = &entry{proc: l.Proc, source: l.Source}
 			slog.Info("re-adopted", "port", port, "proc", l.Proc)
 			continue
@@ -203,6 +242,7 @@ func (d *Daemon) reclaim(ctx context.Context) error {
 			e.unconfirmed = true
 		}
 	}
+	d.closeUnclaimed(ctx, unclaimed)
 	sort.Ints(stale)
 	if len(stale) > 0 {
 		if d.DryRun {
@@ -221,6 +261,50 @@ func (d *Daemon) reclaim(ctx context.Context) error {
 	d.dirty = true
 	d.flush()
 	return nil
+}
+
+// closeUnclaimed turns Funnel off for public ports nobody can be shown to own.
+func (d *Daemon) closeUnclaimed(ctx context.Context, ports []int) {
+	if len(ports) == 0 {
+		return
+	}
+	sort.Ints(ports)
+	if d.DryRun {
+		slog.Warn("would turn Funnel off for public ports with no record of who opened them", "ports", ports)
+		return
+	}
+	for _, port := range ports {
+		d.closing[port] = true
+		d.warn(ctx, port, fmt.Sprintf("port %d was open to the PUBLIC INTERNET through Funnel, and with no readable state file nothing shows who opened it. ts-autoserve is turning Funnel off for it and leaving the tailnet mapping. If you meant it to be public, open it again with tailscale funnel, or list it in funnel_ports; a mapping you open from now on is left alone.", port))
+	}
+	d.closeFunnels(ctx)
+}
+
+// closeFunnels makes one attempt at the ports still waiting for Funnel to go
+// off. They stay in the state file until it works, so a run that dies first
+// leaves the next one treating them as its own.
+func (d *Daemon) closeFunnels(ctx context.Context) {
+	if len(d.closing) == 0 {
+		return
+	}
+	ports := slices.Sorted(maps.Keys(d.closing))
+	if err := d.Pub.CloseFunnel(ctx, ports); err != nil {
+		slog.Error("cannot turn Funnel off; these ports are still public; trying again on the next poll", "ports", ports, "err", err)
+		d.dirty = true
+		return
+	}
+	d.closing = map[int]bool{}
+	d.dirty = true
+	slog.Info("turned Funnel off", "ports", ports)
+}
+
+// warn says something about a public port where the owner can see it: the log
+// for one reading it, a notification for a daemon nobody is watching.
+func (d *Daemon) warn(ctx context.Context, port int, text string) {
+	slog.Warn(text, "port", port)
+	if !d.DryRun {
+		d.notify(ctx, notify.Event{Kind: "warning", Port: port, Text: text})
+	}
 }
 
 // refresh writes the re-adopted mappings again, so whether each one is open
@@ -254,6 +338,9 @@ func (d *Daemon) save(upcoming ...int) error {
 	}
 	ports := slices.Clone(upcoming)
 	for port := range d.owned {
+		ports = append(ports, port)
+	}
+	for port := range d.closing {
 		ports = append(ports, port)
 	}
 	sort.Ints(ports)
@@ -300,6 +387,7 @@ func (d *Daemon) rollBack(ctx context.Context) {
 // Poll runs one reconciliation pass.
 func (d *Daemon) Poll(ctx context.Context) error {
 	d.rollBack(ctx)
+	d.closeFunnels(ctx)
 	live, err := d.candidates(ctx)
 	if err != nil {
 		d.flush()

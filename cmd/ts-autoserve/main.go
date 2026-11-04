@@ -8,6 +8,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -209,7 +210,7 @@ func statusCommand(cfgPath string, asJSON bool) error {
 		return err
 	}
 	managed, err := state.New(state.DefaultPath()).Load()
-	if err != nil {
+	if err != nil && !errors.Is(err, state.ErrNoRecord) {
 		return err
 	}
 	st, err := service.Status()
@@ -421,7 +422,7 @@ func run(cfgPath, mode string, once, dryRun bool) error {
 		"state", state.DefaultPath())
 
 	if once {
-		return d.Poll(ctx)
+		return d.Once(ctx)
 	}
 	return d.Run(ctx)
 }

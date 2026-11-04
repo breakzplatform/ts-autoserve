@@ -11,11 +11,16 @@ package state
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 )
+
+// ErrNoRecord is what Load returns when there is no state file: a first run, or
+// a file someone deleted, and the two cannot be told apart.
+var ErrNoRecord = errors.New("no state file")
 
 // Store is the file the daemon keeps its published ports in.
 type Store struct{ Path string }
@@ -40,12 +45,12 @@ type file struct {
 	Ports []int `json:"ports"`
 }
 
-// Load reports the ports the last run had published. A missing file is a first
-// run, not a failure.
+// Load reports the ports the last run had published. Without a file it returns
+// an empty set and ErrNoRecord.
 func (s *Store) Load() (map[int]bool, error) {
 	data, err := os.ReadFile(s.Path)
 	if os.IsNotExist(err) {
-		return map[int]bool{}, nil
+		return map[int]bool{}, ErrNoRecord
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", s.Path, err)

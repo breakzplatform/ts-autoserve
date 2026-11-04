@@ -3,6 +3,8 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -11,19 +13,23 @@ import (
 	"github.com/breakzplatform/ts-autoserve/internal/discover"
 	"github.com/breakzplatform/ts-autoserve/internal/notify"
 	"github.com/breakzplatform/ts-autoserve/internal/portset"
+	"github.com/breakzplatform/ts-autoserve/internal/state"
 )
 
 type fakePub struct {
-	published   map[int]bool
-	public      map[int]bool // open to the internet, as AllowFunnel would say
-	funnel      map[int]bool // the ports the real client is told to open
-	publishes   []int
-	withdraws   []int
-	failPort    int   // Publish fails having written nothing
-	partial     bool  // Publish writes the mapping, then fails: a failed advertise
-	withdrawErr error // Withdraw fails having written nothing
-	onPublish   func([]int)
-	calls       int // Publish calls, to prove a batch is one round trip
+	published    map[int]bool
+	public       map[int]bool // open to the internet, as AllowFunnel would say
+	funnel       map[int]bool // the ports the real client is told to open
+	publishes    []int
+	withdraws    []int
+	failPort     int   // Publish fails having written nothing
+	partial      bool  // Publish writes the mapping, then fails: a failed advertise
+	withdrawErr  error // Withdraw fails having written nothing
+	onPublish    func([]int)
+	closed       []int
+	closeErr     error
+	funnelledErr error
+	calls        int // Publish calls, to prove a batch is one round trip
 }
 
 func newFakePub() *fakePub {
@@ -67,6 +73,28 @@ func (f *fakePub) Withdraw(_ context.Context, ports []int) error {
 		delete(f.published, port)
 		delete(f.public, port)
 		f.withdraws = append(f.withdraws, port)
+	}
+	return nil
+}
+
+func (f *fakePub) Funnelled(context.Context) (map[int]bool, error) {
+	if f.funnelledErr != nil {
+		return nil, f.funnelledErr
+	}
+	out := map[int]bool{}
+	for p := range f.public {
+		out[p] = true
+	}
+	return out, nil
+}
+
+func (f *fakePub) CloseFunnel(_ context.Context, ports []int) error {
+	if f.closeErr != nil {
+		return f.closeErr
+	}
+	for _, port := range ports {
+		delete(f.public, port)
+		f.closed = append(f.closed, port)
 	}
 	return nil
 }
@@ -621,6 +649,194 @@ func TestUnreadableStateWithdrawsNothing(t *testing.T) {
 	}
 	if !pub.published[3000] {
 		t.Errorf("withdrew a mapping without knowing whose it was")
+	}
+}
+
+func warnings(rec *recorder) map[int]string {
+	out := map[int]string{}
+	for _, ev := range rec.events {
+		if ev.Kind == "warning" {
+			out[ev.Port] = ev.Text
+		}
+	}
+	return out
+}
+
+// With no readable record nothing can show who made a public mapping, so it
+// stops being public, and the owner is told. The mapping itself stays.
+func TestPublicMappingWithNoRecordIsClosed(t *testing.T) {
+	for name, loadErr := range map[string]error{
+		"corrupt state": fmt.Errorf("unexpected end of JSON input"),
+		"missing state": state.ErrNoRecord,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			src := &fakeSource{ports: []int{8443}}
+			pub := newFakePub()
+			pub.published[8443], pub.public[8443] = true, true
+			store := &fakeStore{err: loadErr}
+			rec := &recorder{}
+			d := New(testConfig(t), []discover.Source{src}, pub, []notify.Notifier{rec})
+			d.Store = store
+			if err := d.reclaim(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if pub.public[8443] {
+				t.Fatal("still public, with nothing to show the daemon may leave it so")
+			}
+			if !pub.published[8443] {
+				t.Error("the tailnet mapping was removed too")
+			}
+			if !strings.Contains(warnings(rec)[8443], "8443") {
+				t.Errorf("events %+v, want a warning naming 8443", rec.events)
+			}
+			if err := d.Poll(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if len(pub.publishes) != 0 {
+				t.Errorf("published over it: %v", pub.publishes)
+			}
+		})
+	}
+}
+
+func TestPublicMappingAmongRecordedStateIsTheUsers(t *testing.T) {
+	pub := newFakePub()
+	pub.published[443], pub.public[443] = true, true // `tailscale funnel`, by hand
+	rec := &recorder{}
+	d := New(testConfig(t), []discover.Source{&fakeSource{}}, pub, []notify.Notifier{rec})
+	d.Store = &fakeStore{}
+	if err := d.reclaim(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !pub.public[443] || !pub.published[443] {
+		t.Fatal("touched a public mapping the state file shows is not the daemon's")
+	}
+	if !strings.Contains(warnings(rec)[443], "443") {
+		t.Errorf("events %+v, want a warning naming 443", rec.events)
+	}
+}
+
+func TestFunnelFlagWithNoHTTPSMappingIsStillFound(t *testing.T) {
+	pub := newFakePub()
+	pub.public[10000] = true // in AllowFunnel, not among the HTTPS ports
+	d := New(testConfig(t), []discover.Source{&fakeSource{}}, pub, nil)
+	d.Store = &fakeStore{err: state.ErrNoRecord}
+	if err := d.reclaim(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if pub.public[10000] {
+		t.Fatal("left a Funnel flag because no HTTPS mapping goes with it")
+	}
+}
+
+func TestListedPublicPortWithNoRecordFollowsTheConfig(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg.Funnel = map[int]bool{8443: true}
+
+	// Listed and answering: what the config asks for, so it is adopted.
+	src := &fakeSource{ports: []int{8443}}
+	pub := newFakePub()
+	pub.funnel = cfg.Funnel
+	pub.published[8443], pub.public[8443] = true, true
+	rec := &recorder{}
+	d := New(cfg, []discover.Source{src}, pub, []notify.Notifier{rec})
+	d.Store = &fakeStore{err: state.ErrNoRecord}
+	if err := d.reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !pub.public[8443] || d.owned[8443] == nil {
+		t.Fatalf("listed live port: public %v, owned %v", pub.public, d.owned)
+	}
+	if !strings.Contains(warnings(rec)[8443], "8443") {
+		t.Errorf("listed live port: events %+v, want a warning", rec.events)
+	}
+
+	// Listed with its server stopped: must not stay public.
+	pub = newFakePub()
+	pub.funnel = cfg.Funnel
+	pub.published[8443], pub.public[8443] = true, true
+	rec = &recorder{}
+	d = New(cfg, []discover.Source{&fakeSource{}}, pub, []notify.Notifier{rec})
+	d.Store = &fakeStore{err: state.ErrNoRecord}
+	if err := d.reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pub.public[8443] || pub.published[8443] {
+		t.Fatal("a listed port whose server stopped stayed up")
+	}
+	if !strings.Contains(warnings(rec)[8443], "8443") {
+		t.Errorf("listed stopped port: events %+v, want a warning", rec.events)
+	}
+}
+
+func TestFailedFunnelCloseIsRetried(t *testing.T) {
+	ctx := context.Background()
+	pub := newFakePub()
+	pub.published[8443], pub.public[8443] = true, true
+	pub.closeErr = fmt.Errorf("tailscaled busy")
+	store := &fakeStore{err: state.ErrNoRecord}
+	d := New(testConfig(t), []discover.Source{&fakeSource{}}, pub, nil)
+	d.Store = store
+	if err := d.reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.saved) != 1 || store.saved[0] != 8443 {
+		t.Fatalf("state = %v, want 8443 kept until it is closed", store.saved)
+	}
+	pub.closeErr = nil
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pub.public[8443] {
+		t.Fatal("the failed close was not tried again")
+	}
+	if len(store.saved) != 0 {
+		t.Errorf("state = %v, want empty once closed", store.saved)
+	}
+}
+
+func TestReclaimFailsWhenFunnelStateIsUnknown(t *testing.T) {
+	pub := newFakePub()
+	pub.funnelledErr = fmt.Errorf("denied")
+	d := New(testConfig(t), []discover.Source{&fakeSource{}}, pub, nil)
+	d.Store = &fakeStore{}
+	if err := d.reclaim(context.Background()); err == nil {
+		t.Fatal("started without knowing what is public")
+	}
+}
+
+func TestDryRunReclaimClosesNothing(t *testing.T) {
+	pub := newFakePub()
+	pub.published[8443], pub.public[8443] = true, true
+	rec := &recorder{}
+	d := New(testConfig(t), []discover.Source{&fakeSource{}}, pub, []notify.Notifier{rec})
+	d.Store = &fakeStore{err: state.ErrNoRecord}
+	d.DryRun = true
+	if err := d.reclaim(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !pub.public[8443] || len(rec.events) != 0 {
+		t.Fatalf("dry run changed something: public %v, events %+v", pub.public, rec.events)
+	}
+}
+
+// A single pass must not forget what the state file holds: the next run would
+// take those mappings for the user's.
+func TestOnceKeepsWhatTheLastRunRecorded(t *testing.T) {
+	ctx := context.Background()
+	src := &fakeSource{ports: []int{3000, 5173}}
+	pub := newFakePub()
+	pub.published[3000] = true
+	store := &fakeStore{ports: []int{3000}}
+	d := New(testConfig(t), []discover.Source{src}, pub, nil)
+	d.Store = store
+	if err := d.Once(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(store.saved, []int{3000, 5173}) {
+		t.Fatalf("state = %v, want both ports", store.saved)
 	}
 }
 
