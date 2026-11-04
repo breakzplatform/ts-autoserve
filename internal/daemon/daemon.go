@@ -63,6 +63,7 @@ type Daemon struct {
 	failing  map[string]bool    // sources whose last answer was an error
 	now      func() time.Time
 	started  bool
+	dirty    bool // owned changed since the state file was last written
 }
 
 // process names a listening process. The name guards against a pid reused
@@ -76,6 +77,10 @@ type entry struct {
 	proc    string
 	source  string
 	missing int // consecutive polls without the port
+	// unconfirmed marks a mapping left in an unknown shape by a write that
+	// failed partway. It may be up, and may be public, so it stays the daemon's
+	// to clean up: it is withdrawn before anything else happens to the port.
+	unconfirmed bool
 }
 
 // New returns a daemon ready to run.
@@ -247,18 +252,50 @@ func (d *Daemon) save() {
 	}
 }
 
+// flush writes the state file if this poll changed what the daemon owns.
+func (d *Daemon) flush() {
+	if d.dirty {
+		d.save()
+		d.dirty = false
+	}
+}
+
+// rollBack withdraws the mappings a failed write may have left up. One that goes
+// is forgotten, so a port still wanted is published afresh on this same poll.
+func (d *Daemon) rollBack(ctx context.Context) {
+	var ports []int
+	for port, e := range d.owned {
+		if e.unconfirmed {
+			ports = append(ports, port)
+		}
+	}
+	if len(ports) == 0 {
+		return
+	}
+	sort.Ints(ports)
+	if err := d.Pub.Withdraw(ctx, ports); err != nil {
+		slog.Error("cannot withdraw mappings a failed write may have left up", "ports", ports, "err", err)
+		return
+	}
+	for _, port := range ports {
+		delete(d.owned, port)
+	}
+	d.dirty = true
+	slog.Info("withdrew mappings a failed write may have left up", "ports", ports)
+}
+
 // Poll runs one reconciliation pass.
 func (d *Daemon) Poll(ctx context.Context) error {
+	d.rollBack(ctx)
 	live, err := d.candidates(ctx)
 	if err != nil {
+		d.flush()
 		return err
 	}
 
 	fresh := d.publishNew(ctx, live)
-	gone := d.withdrawGone(ctx, live)
-	if len(fresh) > 0 || gone > 0 {
-		d.save()
-	}
+	d.withdrawGone(ctx, live)
+	d.flush()
 
 	if !d.started {
 		d.started = true
@@ -325,10 +362,21 @@ func (d *Daemon) publishNew(ctx context.Context, live map[int]discover.Listener)
 	}
 
 	if err := d.Pub.Publish(ctx, fresh); err != nil {
-		// Nothing was written, so the whole batch is retried on the next poll.
+		// Publish can fail after writing the serve config, so the batch may be
+		// up, Funnel included. It is taken down now and retried on the next
+		// poll; if that fails too, the ports stay ours until it works.
 		slog.Error("publish failed", "ports", fresh, "err", err)
+		if err := d.Pub.Withdraw(ctx, fresh); err != nil {
+			slog.Error("cannot withdraw after a failed publish", "ports", fresh, "err", err)
+			for _, port := range fresh {
+				l := live[port]
+				d.owned[port] = &entry{proc: l.Proc, source: l.Source, unconfirmed: true}
+			}
+			d.dirty = true
+		}
 		return nil
 	}
+	d.dirty = true
 	for _, port := range fresh {
 		l := live[port]
 		d.owned[port] = &entry{proc: l.Proc, source: l.Source}
@@ -405,11 +453,11 @@ func (d *Daemon) serviceURL(ctx context.Context, port int) string {
 }
 
 // withdrawGone drops the ports we own that have been absent for the grace
-// period, and reports how many went.
-func (d *Daemon) withdrawGone(ctx context.Context, live map[int]discover.Listener) int {
+// period.
+func (d *Daemon) withdrawGone(ctx context.Context, live map[int]discover.Listener) {
 	var expired []int
 	for port, e := range d.owned {
-		if _, ok := live[port]; ok {
+		if _, ok := live[port]; ok || e.unconfirmed { // rollBack retries those
 			continue
 		}
 		e.missing++
@@ -419,13 +467,14 @@ func (d *Daemon) withdrawGone(ctx context.Context, live map[int]discover.Listene
 		expired = append(expired, port)
 	}
 	if len(expired) == 0 {
-		return 0
+		return
 	}
 	sort.Ints(expired)
 	if err := d.Pub.Withdraw(ctx, expired); err != nil {
 		slog.Error("withdraw failed", "ports", expired, "err", err)
-		return 0
+		return
 	}
+	d.dirty = true
 	for _, port := range expired {
 		e := d.owned[port]
 		delete(d.owned, port)
@@ -434,7 +483,6 @@ func (d *Daemon) withdrawGone(ctx context.Context, live map[int]discover.Listene
 			Kind: "down", Port: port, Proc: e.proc, Source: e.source,
 		})
 	}
-	return len(expired)
 }
 
 // shutdown withdraws every mapping this run created, so a stopped daemon does

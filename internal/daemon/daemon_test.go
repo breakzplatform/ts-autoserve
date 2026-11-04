@@ -14,14 +14,32 @@ import (
 )
 
 type fakePub struct {
-	published map[int]bool
-	publishes []int
-	withdraws []int
-	failPort  int
-	calls     int // Publish calls, to prove a batch is one round trip
+	published   map[int]bool
+	public      map[int]bool // open to the internet, as AllowFunnel would say
+	funnel      map[int]bool // the ports the real client is told to open
+	publishes   []int
+	withdraws   []int
+	failPort    int   // Publish fails having written nothing
+	partial     bool  // Publish writes the mapping, then fails: a failed advertise
+	withdrawErr error // Withdraw fails having written nothing
+	calls       int   // Publish calls, to prove a batch is one round trip
 }
 
-func newFakePub() *fakePub { return &fakePub{published: map[int]bool{}} }
+func newFakePub() *fakePub {
+	return &fakePub{published: map[int]bool{}, public: map[int]bool{}}
+}
+
+func (f *fakePub) write(ports []int) {
+	for _, port := range ports {
+		f.published[port] = true
+		f.publishes = append(f.publishes, port)
+		if f.funnel[port] {
+			f.public[port] = true
+		} else {
+			delete(f.public, port)
+		}
+	}
+}
 
 func (f *fakePub) Publish(_ context.Context, ports []int) error {
 	f.calls++
@@ -30,16 +48,20 @@ func (f *fakePub) Publish(_ context.Context, ports []int) error {
 			return fmt.Errorf("boom")
 		}
 	}
-	for _, port := range ports {
-		f.published[port] = true
-		f.publishes = append(f.publishes, port)
+	f.write(ports)
+	if f.partial {
+		return fmt.Errorf("advertise services: boom")
 	}
 	return nil
 }
 
 func (f *fakePub) Withdraw(_ context.Context, ports []int) error {
+	if f.withdrawErr != nil {
+		return f.withdrawErr
+	}
 	for _, port := range ports {
 		delete(f.published, port)
+		delete(f.public, port)
 		f.withdraws = append(f.withdraws, port)
 	}
 	return nil
@@ -78,6 +100,7 @@ func (f *fakeStore) Load() (map[int]bool, error) {
 
 func (f *fakeStore) Save(ports []int) error {
 	f.saved = append([]int(nil), ports...)
+	f.ports = f.saved // the next run reads what this one wrote
 	f.saves++
 	return nil
 }
@@ -190,22 +213,140 @@ func TestDryRunChangesNothing(t *testing.T) {
 }
 
 func TestFailedPublishIsRetriedNextPoll(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail func(*fakePub, bool)
+	}{
+		{"writes nothing", func(p *fakePub, on bool) {
+			p.failPort = 0
+			if on {
+				p.failPort = 8443
+			}
+		}},
+		{"writes the mapping", func(p *fakePub, on bool) { p.partial = on }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			cfg := testConfig(t)
+			cfg.Funnel = map[int]bool{8443: true}
+			src := &fakeSource{ports: []int{8443}}
+			pub := newFakePub()
+			pub.funnel = cfg.Funnel
+			tc.fail(pub, true)
+			store := &fakeStore{}
+			d := New(cfg, []discover.Source{src}, pub, nil)
+			d.Store = store
+
+			if err := d.Poll(ctx); err != nil {
+				t.Fatalf("Poll: %v", err)
+			}
+			if pub.public[8443] {
+				t.Fatal("a failed publish left the port public")
+			}
+			tc.fail(pub, false)
+			if err := d.Poll(ctx); err != nil {
+				t.Fatalf("Poll: %v", err)
+			}
+			if !pub.published[8443] || d.owned[8443] == nil {
+				t.Fatalf("not owned after the failure cleared: published %v, owned %v", pub.published, d.owned)
+			}
+
+			// It is the daemon's now, so it goes when the server does.
+			src.ports = nil
+			for range cfg.Grace + 1 {
+				if err := d.Poll(ctx); err != nil {
+					t.Fatalf("Poll: %v", err)
+				}
+			}
+			if pub.published[8443] || pub.public[8443] {
+				t.Error("still published after its server stopped")
+			}
+		})
+	}
+}
+
+// A publish that wrote the mapping and failed, and whose rollback failed too,
+// leaves a public port behind that only this daemon knows about.
+func TestPartialPublishIsRolledBackOnceWithdrawWorks(t *testing.T) {
 	ctx := context.Background()
 	cfg := testConfig(t)
-	src := &fakeSource{ports: []int{3000}}
+	cfg.Funnel = map[int]bool{8443: true}
+	src := &fakeSource{ports: []int{8443}}
 	pub := newFakePub()
-	pub.failPort = 3000
-	d := New(cfg, []discover.Source{src}, pub, nil)
+	pub.funnel = cfg.Funnel
+	pub.partial = true
+	pub.withdrawErr = fmt.Errorf("tailscaled busy")
+	store := &fakeStore{}
+	rec := &recorder{}
+	d := New(cfg, []discover.Source{src}, pub, []notify.Notifier{rec})
+	d.Store = store
 
 	if err := d.Poll(ctx); err != nil {
 		t.Fatalf("Poll: %v", err)
 	}
-	pub.failPort = 0
+	if !pub.public[8443] {
+		t.Fatal("test setup: the partial publish should have written the mapping")
+	}
+	if len(store.saved) != 1 || store.saved[0] != 8443 {
+		t.Fatalf("state = %v, want 8443 recorded while it may be up", store.saved)
+	}
+
+	// The server stops while the rollback keeps failing, then it works.
+	src.ports = nil
+	for range cfg.Grace + 2 {
+		if err := d.Poll(ctx); err != nil {
+			t.Fatalf("Poll: %v", err)
+		}
+	}
+	if !pub.public[8443] {
+		t.Fatal("test setup: withdraw should still be failing")
+	}
+	pub.withdrawErr = nil
 	if err := d.Poll(ctx); err != nil {
 		t.Fatalf("Poll: %v", err)
 	}
-	if !pub.published[3000] {
-		t.Errorf("port 3000 never published after the failure cleared")
+	if pub.published[8443] || pub.public[8443] {
+		t.Fatal("still public once withdraw worked")
+	}
+	if len(store.saved) != 0 {
+		t.Errorf("state = %v, want empty", store.saved)
+	}
+	for _, ev := range rec.events {
+		if ev.Port == 8443 {
+			t.Errorf("announced %+v for a port that never went up", ev)
+		}
+	}
+}
+
+func TestPartialPublishIsCleanedUpAfterARestart(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg.Funnel = map[int]bool{8443: true}
+	src := &fakeSource{ports: []int{8443}}
+	pub := newFakePub()
+	pub.funnel = cfg.Funnel
+	pub.partial = true
+	pub.withdrawErr = fmt.Errorf("tailscaled busy")
+	store := &fakeStore{}
+	d := New(cfg, []discover.Source{src}, pub, nil)
+	d.Store = store
+	if err := d.Poll(ctx); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+
+	// The daemon dies. The owner stops the server, takes the port off
+	// funnel_ports and starts it again.
+	pub.partial, pub.withdrawErr = false, nil
+	src.ports = nil
+	cfg.Funnel = nil
+	pub.funnel = nil
+	next := New(cfg, []discover.Source{src}, pub, nil)
+	next.Store = store
+	if err := next.reclaim(ctx); err != nil {
+		t.Fatalf("reclaim: %v", err)
+	}
+	if pub.published[8443] || pub.public[8443] {
+		t.Fatal("8443 stayed public after its server stopped and a restart")
 	}
 }
 

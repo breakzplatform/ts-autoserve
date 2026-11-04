@@ -104,6 +104,10 @@ func (c *Client) URL(ctx context.Context, port int) (string, error) {
 // Every port goes in on one read-modify-write: a service that opens five ports
 // at once is one round trip to tailscaled and one node update on the tailnet,
 // not five, and nothing the user changes in between can be clobbered halfway.
+//
+// An error does not mean nothing changed: advertising a service comes after the
+// write, so the ports may already be served, on Funnel too. The caller has to
+// treat them as possibly up.
 func (c *Client) Publish(ctx context.Context, ports []int) error {
 	err := c.mutate(ctx, ports, func(sc *ipn.ServeConfig, hp ipn.HostPort, port int) {
 		if sc.TCP == nil {
