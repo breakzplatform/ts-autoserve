@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-06
+
 ### Security
 
 - The default `exclude_ports` now covers the Docker API (2375-2376), MySQL,
@@ -15,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the tailnet, although SECURITY.md lists them as ports never to share. A
   config file that sets `exclude_ports` still replaces the whole list.
 
-## [0.2.0] - 2026-10-27
+## [0.2.0] - 2026-10-26
 
 ### Added
 
@@ -76,7 +78,8 @@ them on the tailnet, without per-project setup.
   a state file and withdraws nothing else, so a `tailscale serve` you set up
   yourself survives its startup and its shutdown.
 
-[Unreleased]: https://github.com/breakzplatform/ts-autoserve/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/breakzplatform/ts-autoserve/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/breakzplatform/ts-autoserve/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/breakzplatform/ts-autoserve/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/breakzplatform/ts-autoserve/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/breakzplatform/ts-autoserve/releases/tag/v0.1.0
