@@ -164,11 +164,12 @@ The rules are strict on purpose:
   `tailscale funnel status`.
 - **Checked against the serve config at startup.** The daemon reads what is
   really public, not only its state file. A public port its state file doesn't
-  name is yours: it stays, and the log and a `warning` notification name it. With
-  no readable state file (a first run, or one deleted or corrupted) nothing shows
-  who opened it, so the daemon turns Funnel off for it and warns the same way.
-  The tailnet mapping stays. If it was yours, open it again; from then on there
-  is a state file and it is left alone.
+  name is yours: it stays, and the log and a `warning` notification name it. No
+  state file at all (a first run, or one deleted) counts as an empty one. With a
+  state file that can't be read (corrupt, or no permission) nothing shows who
+  opened it, so the daemon turns Funnel off for it and warns the same way. The
+  tailnet mapping stays. If it was yours, open it again; from then on the file is
+  rewritten and it is left alone.
 
 ### A name of its own (Tailscale Services, beta)
 
@@ -579,8 +580,8 @@ fails, it prints a warning on stderr and reports every `process` as `null`.
   its server is running. The serve config doesn't record who made a mapping, so
   the daemon relies on its own state file. Anything it didn't write down as its
   own is yours, including a mapping you make while it's running. One exception:
-  with no readable state file, a public port not in `funnel_ports` has Funnel
-  turned off, with a warning (see [Public ports](#public-ports-funnel)).
+  with a state file that can't be read, a public port not in `funnel_ports` has
+  Funnel turned off, with a warning (see [Public ports](#public-ports-funnel)).
 - **Expose anything publicly on its own.** It uses Serve (tailnet-only). Funnel
   is used only for the ports you list in `funnel_ports`, one by one.
 - **Leave its own mappings behind, if it gets the chance.** On shutdown it

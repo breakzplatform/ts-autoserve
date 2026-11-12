@@ -652,6 +652,8 @@ func TestUnreadableStateWithdrawsNothing(t *testing.T) {
 	}
 }
 
+var errCorrupt = fmt.Errorf("unexpected end of JSON input")
+
 func warnings(rec *recorder) map[int]string {
 	out := map[int]string{}
 	for _, ev := range rec.events {
@@ -662,12 +664,12 @@ func warnings(rec *recorder) map[int]string {
 	return out
 }
 
-// With no readable record nothing can show who made a public mapping, so it
+// With an unreadable record nothing can show who made a public mapping, so it
 // stops being public, and the owner is told. The mapping itself stays.
-func TestPublicMappingWithNoRecordIsClosed(t *testing.T) {
+func TestPublicMappingWithUnreadableRecordIsClosed(t *testing.T) {
 	for name, loadErr := range map[string]error{
-		"corrupt state": fmt.Errorf("unexpected end of JSON input"),
-		"missing state": state.ErrNoRecord,
+		"corrupt state":    fmt.Errorf("unexpected end of JSON input"),
+		"unreadable state": fmt.Errorf("permission denied"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
@@ -700,6 +702,35 @@ func TestPublicMappingWithNoRecordIsClosed(t *testing.T) {
 	}
 }
 
+// Every fresh install starts with no state file, so a Funnel found then is the
+// user's, opened by hand before the first run.
+func TestPublicMappingOnFirstRunIsTheUsers(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg.Funnel = map[int]bool{8443: true}
+	pub := newFakePub()
+	pub.funnel = cfg.Funnel
+	pub.published[443], pub.public[443] = true, true
+	pub.published[8443], pub.public[8443] = true, true
+	rec := &recorder{}
+	d := New(cfg, []discover.Source{&fakeSource{}}, pub, []notify.Notifier{rec})
+	d.Store = &fakeStore{err: state.ErrNoRecord}
+	if err := d.reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, port := range []int{443, 8443} {
+		if !pub.public[port] || !pub.published[port] {
+			t.Errorf("port %d: touched a public mapping found on the first run", port)
+		}
+		if !strings.Contains(warnings(rec)[port], fmt.Sprint(port)) {
+			t.Errorf("events %+v, want a warning naming %d", rec.events, port)
+		}
+	}
+	if d.owned[8443] != nil {
+		t.Error("adopted a mapping the user opened, so it would be withdrawn with its server")
+	}
+}
+
 func TestPublicMappingAmongRecordedStateIsTheUsers(t *testing.T) {
 	pub := newFakePub()
 	pub.published[443], pub.public[443] = true, true // `tailscale funnel`, by hand
@@ -721,7 +752,7 @@ func TestFunnelFlagWithNoHTTPSMappingIsStillFound(t *testing.T) {
 	pub := newFakePub()
 	pub.public[10000] = true // in AllowFunnel, not among the HTTPS ports
 	d := New(testConfig(t), []discover.Source{&fakeSource{}}, pub, nil)
-	d.Store = &fakeStore{err: state.ErrNoRecord}
+	d.Store = &fakeStore{err: errCorrupt}
 	if err := d.reclaim(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -730,7 +761,7 @@ func TestFunnelFlagWithNoHTTPSMappingIsStillFound(t *testing.T) {
 	}
 }
 
-func TestListedPublicPortWithNoRecordFollowsTheConfig(t *testing.T) {
+func TestListedPublicPortWithUnreadableRecordFollowsTheConfig(t *testing.T) {
 	ctx := context.Background()
 	cfg := testConfig(t)
 	cfg.Funnel = map[int]bool{8443: true}
@@ -742,7 +773,7 @@ func TestListedPublicPortWithNoRecordFollowsTheConfig(t *testing.T) {
 	pub.published[8443], pub.public[8443] = true, true
 	rec := &recorder{}
 	d := New(cfg, []discover.Source{src}, pub, []notify.Notifier{rec})
-	d.Store = &fakeStore{err: state.ErrNoRecord}
+	d.Store = &fakeStore{err: errCorrupt}
 	if err := d.reclaim(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -759,7 +790,7 @@ func TestListedPublicPortWithNoRecordFollowsTheConfig(t *testing.T) {
 	pub.published[8443], pub.public[8443] = true, true
 	rec = &recorder{}
 	d = New(cfg, []discover.Source{&fakeSource{}}, pub, []notify.Notifier{rec})
-	d.Store = &fakeStore{err: state.ErrNoRecord}
+	d.Store = &fakeStore{err: errCorrupt}
 	if err := d.reclaim(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -776,7 +807,7 @@ func TestFailedFunnelCloseIsRetried(t *testing.T) {
 	pub := newFakePub()
 	pub.published[8443], pub.public[8443] = true, true
 	pub.closeErr = fmt.Errorf("tailscaled busy")
-	store := &fakeStore{err: state.ErrNoRecord}
+	store := &fakeStore{err: errCorrupt}
 	d := New(testConfig(t), []discover.Source{&fakeSource{}}, pub, nil)
 	d.Store = store
 	if err := d.reclaim(ctx); err != nil {
@@ -812,7 +843,7 @@ func TestDryRunReclaimClosesNothing(t *testing.T) {
 	pub.published[8443], pub.public[8443] = true, true
 	rec := &recorder{}
 	d := New(testConfig(t), []discover.Source{&fakeSource{}}, pub, []notify.Notifier{rec})
-	d.Store = &fakeStore{err: state.ErrNoRecord}
+	d.Store = &fakeStore{err: errCorrupt}
 	d.DryRun = true
 	if err := d.reclaim(context.Background()); err != nil {
 		t.Fatal(err)

@@ -292,7 +292,7 @@ func TestStartupClosesWhatIsNoLongerWanted(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, nil, false, false},
-		{"state file deleted", func(*testing.T) {}, listening{8443}, true, false},
+		{"no state file yet: the user's", func(*testing.T) {}, listening{8443}, true, true},
 		{"state file corrupt", func(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(statePath()), 0o700); err != nil {
 				t.Fatal(err)

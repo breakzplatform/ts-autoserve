@@ -203,11 +203,14 @@ func (d *Daemon) watch(ctx context.Context) <-chan struct{} {
 // never published over, never withdrawn.
 //
 // A port open to the internet is held to more. Ports are written down before
-// they are published, so with a readable state file a public mapping it does
-// not name is really the user's: it stays, with a warning naming it. With no
-// readable file nothing shows who made it, and being wrong in that direction
-// is the expensive one, so it stops being public unless funnel_ports asks for
-// it: Funnel goes off, the tailnet mapping stays, and the owner is told.
+// they are published, so a public mapping the state file does not name is
+// really the user's: it stays, with a warning naming it. A missing file counts
+// as an empty one: every fresh install starts without it, and a Funnel there is
+// almost always one the user opened by hand. Only a file that exists but cannot
+// be read leaves nothing to show who made a public mapping, and being wrong in
+// that direction is the expensive one, so it stops being public unless
+// funnel_ports asks for it: Funnel goes off, the tailnet mapping stays, and the
+// owner is told.
 func (d *Daemon) reclaim(ctx context.Context) error {
 	published, err := d.Pub.Published(ctx)
 	if err != nil {
@@ -218,7 +221,7 @@ func (d *Daemon) reclaim(ctx context.Context) error {
 		return err
 	}
 	mine, err := d.remembered()
-	recorded := err == nil && d.Store != nil
+	recorded := (err == nil || errors.Is(err, state.ErrNoRecord)) && d.Store != nil
 	if err != nil && !errors.Is(err, state.ErrNoRecord) {
 		slog.Warn("cannot read state; no mapping found now can be shown to be this daemon's", "err", err)
 	}
@@ -242,7 +245,7 @@ func (d *Daemon) reclaim(ctx context.Context) error {
 			continue
 		}
 		if !mine[port] {
-			d.warn(ctx, port, fmt.Sprintf("port %d is open to the PUBLIC INTERNET through Funnel, and with no readable state file nothing shows who opened it. funnel_ports lists it, so ts-autoserve takes it over: it stays public while its server runs, and goes when the server stops.", port))
+			d.warn(ctx, port, fmt.Sprintf("port %d is open to the PUBLIC INTERNET through Funnel, and with an unreadable state file nothing shows who opened it. funnel_ports lists it, so ts-autoserve takes it over: it stays public while its server runs, and goes when the server stops.", port))
 		}
 		// Ours. Keep it only if it still has a server and the config still
 		// wants that port published: an exclusion added since the last run
@@ -289,12 +292,12 @@ func (d *Daemon) closeUnclaimed(ctx context.Context, ports []int) {
 	}
 	sort.Ints(ports)
 	if d.DryRun {
-		slog.Warn("would turn Funnel off for public ports with no record of who opened them", "ports", ports)
+		slog.Warn("would turn Funnel off for public ports an unreadable state file cannot vouch for", "ports", ports)
 		return
 	}
 	for _, port := range ports {
 		d.closing[port] = true
-		d.warn(ctx, port, fmt.Sprintf("port %d was open to the PUBLIC INTERNET through Funnel, and with no readable state file nothing shows who opened it. ts-autoserve is turning Funnel off for it and leaving the tailnet mapping. If you meant it to be public, open it again with tailscale funnel, or list it in funnel_ports; a mapping you open from now on is left alone.", port))
+		d.warn(ctx, port, fmt.Sprintf("port %d was open to the PUBLIC INTERNET through Funnel, and with an unreadable state file nothing shows who opened it. ts-autoserve is turning Funnel off for it and leaving the tailnet mapping. If you meant it to be public, open it again with tailscale funnel, or list it in funnel_ports; a mapping you open from now on is left alone.", port))
 	}
 	d.closeFunnels(ctx)
 }

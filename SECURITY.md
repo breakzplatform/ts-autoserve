@@ -27,10 +27,10 @@ startup it reads the real Funnel state from the serve config:
 | In the state file, server running, in `funnel_ports` | stays public |
 | In the state file, no longer in `funnel_ports` | rewritten tailnet-only |
 | In the state file, server stopped | withdrawn |
-| Not in a readable state file | yours: left alone, with a warning naming it |
-| No readable state file, in `funnel_ports`, server running | adopted, stays public, with a warning naming it |
-| No readable state file, in `funnel_ports`, server stopped | withdrawn, with a warning naming it |
-| No readable state file, not in `funnel_ports` | Funnel off, tailnet mapping kept, with a warning naming it |
+| Not in the state file, or no state file yet | yours: left alone, with a warning naming it |
+| State file unreadable, in `funnel_ports`, server running | adopted, stays public, with a warning naming it |
+| State file unreadable, in `funnel_ports`, server stopped | withdrawn, with a warning naming it |
+| State file unreadable, not in `funnel_ports` | Funnel off, tailnet mapping kept, with a warning naming it |
 
 **Killing the daemon without restarting it leaves its mappings up, Funnel
 included.** `SIGKILL`, a crash, a power cut, or a service manager that gives up
@@ -42,9 +42,11 @@ which case the next start does. If you won't be starting it again, check with
 `tailscale funnel status`, and close anything left with `tailscale funnel reset`,
 which removes the rest of the serve config as well.
 
-A first run and a deleted state file look the same, so the last row also applies
-to a Funnel you opened by hand before the first run. It costs one `tailscale
-funnel` to reopen, and a mapping you open after that is left alone.
+A first run and a deleted state file look the same. Since every fresh install
+starts without one, a missing file counts as an empty record: a Funnel you
+opened by hand before the first run is left alone. The cost is on the other
+side: if the file of a daemon that died is deleted, its public ports are taken
+for yours and stay up until you close them; the warning names each one.
 
 ## The main risks
 
