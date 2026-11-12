@@ -1567,6 +1567,32 @@ func TestDockerProxyPortIsWithheldWhileDockerFails(t *testing.T) {
 	}
 }
 
+func TestDockerProxyPortIsWithheldUntilDockerClaimsIt(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg.Funnel = map[int]bool{3000: true}
+	// Docker answers, but its list does not have the container yet.
+	docker := &listSource{name: "docker"}
+	host := &listSource{name: "host", ls: []discover.Listener{{Port: 3000, PID: 77, Proc: "docker-proxy", Source: "host"}}}
+	pub := newFakePub()
+	pub.funnel = cfg.Funnel
+	d := New(cfg, []discover.Source{docker, host}, pub, nil)
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pub.published[3000] {
+		t.Fatal("published Docker's proxy before Docker named the container behind it")
+	}
+
+	docker.set([]discover.Listener{{Port: 3000, Proc: "quiet", Source: "docker", Skip: true}}, nil)
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pub.published[3000] {
+		t.Fatal("published an opted-out container")
+	}
+}
+
 func TestContainerPortGoesWhileDockerFailsEvenIfTheHostSeesTheProxy(t *testing.T) {
 	ctx := context.Background()
 	cfg := testConfig(t)

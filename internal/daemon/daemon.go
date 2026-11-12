@@ -729,6 +729,16 @@ func (d *Daemon) listening(ctx context.Context) (map[int]discover.Listener, erro
 				delete(out, port)
 			}
 		}
+	} else if d.hasSource(discover.DockerSource) {
+		// Docker answered but did not claim this proxy: its list is behind (a
+		// cached answer, or a container that started between the two calls).
+		// Publishing it now could put a container labelled to skip on Funnel.
+		for port, l := range out {
+			if l.Source != discover.DockerSource && l.DockerProxy() {
+				slog.Debug("withheld until Docker names the container behind the proxy", "port", port, "proc", l.Proc)
+				delete(out, port)
+			}
+		}
 	}
 	// Only when no source answered is there nothing to go on. One that did,
 	// even with nothing listening, is a real answer: without it, ports of a
@@ -737,6 +747,10 @@ func (d *Daemon) listening(ctx context.Context) (map[int]discover.Listener, erro
 		return nil, firstErr
 	}
 	return out, nil
+}
+
+func (d *Daemon) hasSource(name string) bool {
+	return slices.ContainsFunc(d.Sources, func(src discover.Source) bool { return src.Name() == name })
 }
 
 // candidates asks every source what is listening and keeps what the policy wants.
