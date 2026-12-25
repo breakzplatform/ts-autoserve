@@ -305,6 +305,14 @@ func (d *Daemon) reclaim(ctx context.Context) error {
 		}
 		stale = append(stale, port)
 	}
+	for port := range rec.Services {
+		if mine[port] && !found[port] {
+			stale = append(stale, port) // its own mapping is gone, its service may not be
+		}
+	}
+	// Written down first, as for a new port: rewriting can put up a service.
+	d.dirty = true
+	d.flush()
 	if err := d.refresh(ctx); err != nil {
 		// Each may still carry the Funnel flag of the last run's config.
 		slog.Error("cannot rewrite re-adopted mappings; withdrawing them until that works", "err", err)
@@ -409,6 +417,9 @@ func (d *Daemon) publish(ctx context.Context, ports []int) ([]int, error) {
 		}
 		slog.Info("leaving a mapping it did not create", "port", taken.Port)
 		d.foreign[taken.Port] = true
+		if d.opened[taken.Port] && !d.Cfg.Funnel[taken.Port] {
+			d.closing[taken.Port] = true // the mapping is theirs, the Funnel was ours
+		}
 		delete(d.owned, taken.Port)
 		d.dirty = true
 		ports = slices.DeleteFunc(slices.Clone(ports), func(p int) bool { return p == taken.Port })
@@ -870,6 +881,9 @@ func (d *Daemon) listening(ctx context.Context) (map[int]discover.Listener, erro
 			if l.Source != discover.DockerSource && l.DockerProxy() {
 				slog.Debug("withheld until Docker names the container behind the proxy", "port", port, "proc", l.Proc)
 				delete(out, port)
+				if d.Cfg.Funnel[port] {
+					d.dropNow(port)
+				}
 			}
 		}
 		d.withholdUnnamed(out)
@@ -905,6 +919,7 @@ func (d *Daemon) withholdUnnamed(out map[int]discover.Listener) {
 				slog.Warn("not opening a Funnel port whose process cannot be named: it may be Docker's proxy for a container labelled to skip. Run ts-autoserve as the user the server runs as, or set docker.enabled: false", "port", port)
 			}
 			delete(out, port)
+			d.dropNow(port)
 			continue
 		}
 		if d.now().Sub(u.since) < unnamedSettle {
@@ -924,6 +939,14 @@ func (d *Daemon) hasSource(name string) bool {
 	return slices.ContainsFunc(d.Sources, func(src discover.Source) bool { return src.Name() == name })
 }
 
+// dropNow makes this poll withdraw a mapping without the grace period, which is
+// for a server that restarts. Here something listens, and it may not be shared.
+func (d *Daemon) dropNow(port int) {
+	if e := d.owned[port]; e != nil {
+		e.missing = d.Cfg.Grace
+	}
+}
+
 // candidates asks every source what is listening and keeps what the policy wants.
 func (d *Daemon) candidates(ctx context.Context) (map[int]discover.Listener, error) {
 	all, err := d.listening(ctx)
@@ -935,6 +958,8 @@ func (d *Daemon) candidates(ctx context.Context) (map[int]discover.Listener, err
 	for port, l := range all {
 		if d.wanted(l) {
 			out[port] = l
+		} else if l.Skip {
+			d.dropNow(port)
 		}
 	}
 	return out, nil

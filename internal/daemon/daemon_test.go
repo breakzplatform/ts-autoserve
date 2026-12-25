@@ -2020,3 +2020,92 @@ func TestPrivatePortWaitsForAnAnswerBeforeGoingPublic(t *testing.T) {
 		t.Fatal("not public once it answers")
 	}
 }
+
+func TestContainerNotToBeSharedInheritsNoFunnel(t *testing.T) {
+	for name, next := range map[string]struct{ docker, host []discover.Listener }{
+		"opted out":       {docker: []discover.Listener{{Port: 8443, Proc: "quiet", Source: "docker", Skip: true}}},
+		"not listed yet":  {host: []discover.Listener{{Port: 8443, Proc: "docker-proxy", PID: 9, Source: "host"}}},
+		"unnamed process": {host: []discover.Listener{{Port: 8443, Source: "host"}}},
+	} {
+		ctx := context.Background()
+		cfg := testConfig(t)
+		cfg.Grace = 5
+		cfg.Funnel = map[int]bool{8443: true}
+		docker := &listSource{name: "docker"}
+		host := &listSource{name: "host", ls: []discover.Listener{{Port: 8443, Proc: "node", PID: 7, Source: "host"}}}
+		pub := newFakePub()
+		pub.funnel = cfg.Funnel
+		d := New(cfg, []discover.Source{docker, host}, pub, nil)
+		if err := d.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !pub.public[8443] {
+			t.Fatal("not published")
+		}
+		docker.set(next.docker, nil)
+		host.set(next.host, nil)
+		if err := d.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if pub.public[8443] {
+			t.Errorf("%s: still public for the grace period", name)
+		}
+	}
+}
+
+func TestOurFunnelIsClosedOnAMappingTheUserTookOver(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Mode = config.ModeAll
+	cfg.Range, _ = portset.Parse([]string{"3000"})
+	inner := newFakePub()
+	inner.published[3000], inner.public[3000] = true, true
+	pub := &refusingPub{fakePub: inner, err: &tsserve.TakenError{Port: 3000}}
+	d := New(cfg, []discover.Source{&fakeSource{ports: []int{3000}}}, pub, nil)
+	d.Store = &fakeStore{ports: []int{3000}, last: state.Record{Funnel: []int{3000}}}
+	if err := d.reclaim(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if inner.public[3000] || !inner.published[3000] {
+		t.Fatalf("public %v, published %v, want Funnel off and the mapping kept", inner.public, inner.published)
+	}
+}
+
+// keeperPub is a fakePub with a service on every port.
+type keeperPub struct{ *fakePub }
+
+func (keeperPub) Service(int) (state.Service, bool)                    { return state.Service{Name: "svc:web"}, true }
+func (keeperPub) Restore(context.Context, map[int]state.Service) error { return nil }
+
+func TestServiceOutlivingItsPortIsWithdrawn(t *testing.T) {
+	pub := keeperPub{newFakePub()}
+	d := New(testConfig(t), []discover.Source{&fakeSource{}}, pub, nil)
+	d.Store = &fakeStore{ports: []int{5173}, last: state.Record{Services: map[int]state.Service{5173: {Name: "svc:web"}}}}
+	if err := d.reclaim(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(pub.withdraws, 5173) {
+		t.Fatal("forgot a service whose port mapping was removed by hand")
+	}
+}
+
+func TestReAdoptedServiceIsRecordedBeforeItGoesUp(t *testing.T) {
+	inner := newFakePub()
+	inner.published[5173] = true
+	store := &fakeStore{ports: []int{5173}} // from before services
+	inner.onPublish = func([]int) {
+		if store.rec.Services[5173].Name != "svc:web" {
+			t.Errorf("state = %+v while the service goes up", store.rec)
+		}
+	}
+	d := New(testConfig(t), []discover.Source{&fakeSource{ports: []int{5173}}}, keeperPub{inner}, nil)
+	d.Store = store
+	if err := d.reclaim(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if inner.calls != 1 {
+		t.Fatalf("%d publishes, want 1", inner.calls)
+	}
+}
