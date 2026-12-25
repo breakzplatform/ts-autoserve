@@ -64,6 +64,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A server bound only to `::1` or to another loopback address such as
   `127.0.1.1` is no longer published. Serve forwards to `127.0.0.1`, so the URL
   could never work. Bind to `127.0.0.1` or to all interfaces.
+- With Docker running, a port whose process can't be named (another user's, or
+  Docker's own proxy, when the daemon isn't root) is published 10 seconds later,
+  so Docker can claim it first, and never through Funnel. While Docker refuses
+  the daemon, it isn't published at all; 0.2.1 did. `docker.enabled: false`
+  brings that back, except for the containers' own skip label.
+- A mapping that was edited by hand since the daemon published it is the
+  user's: it is no longer rewritten or withdrawn. The same goes for one whose
+  Funnel was turned on by hand between two runs.
 
 ### Fixed
 
@@ -73,6 +81,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the order `ss` or `lsof` printed them in.
 - A process can no longer pass for another PID by naming itself like the `ss`
   output (`x",pid=1`).
+- `-dry-run` without `-once` took down the mappings of the running service when
+  it stopped, or when their servers did. It now changes nothing, as documented.
 
 ## [0.2.1] - 2026-11-06
 
