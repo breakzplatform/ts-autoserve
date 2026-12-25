@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -138,8 +139,39 @@ func (f *fakeAPI) set(t *testing.T, sc *ipn.ServeConfig) {
 	f.mu.Unlock()
 }
 
-// newClient returns a Client wired to a fake tailscaled.
-func newClient(t *testing.T) (*Client, *fakeAPI) {
+// testClient publishes and withdraws by port, keeping the record between the
+// two that the daemon keeps in its state file.
+type testClient struct {
+	*Client
+	rec state.Record
+}
+
+func (c *testClient) Publish(ctx context.Context, ports []int) error {
+	plan, err := c.Plan(ctx, ports)
+	if err != nil {
+		return err
+	}
+	maps.Copy(c.rec, plan)
+	return c.Client.Publish(ctx, plan)
+}
+
+func (c *testClient) Withdraw(ctx context.Context, ports []int) error {
+	rec := state.Record{}
+	for _, port := range ports {
+		g, ok := c.rec[port]
+		if !ok { // recorded by an earlier run
+			g.Mapping = true
+			if svc, ok := c.Services[port]; ok {
+				g.Services = []state.Service{{Name: svc.String()}}
+			}
+		}
+		rec[port] = g
+	}
+	return c.Release(ctx, rec)
+}
+
+// newClient returns a client wired to a fake tailscaled.
+func newClient(t *testing.T) (*testClient, *fakeAPI) {
 	t.Helper()
 	f := &fakeAPI{dnsName: node + ".", serve: []byte("null")}
 	srv := httptest.NewServer(f)
@@ -150,7 +182,7 @@ func newClient(t *testing.T) (*Client, *fakeAPI) {
 		var d net.Dialer
 		return d.DialContext(ctx, "tcp", srv.Listener.Addr().String())
 	}
-	return c, f
+	return &testClient{Client: c, rec: state.Record{}}, f
 }
 
 func hp(port string) ipn.HostPort { return ipn.HostPort(node + ":" + port) }
@@ -465,7 +497,7 @@ func TestCloseFunnelKeepsTheMapping(t *testing.T) {
 	sc := f.config(t)
 	sc.AllowFunnel["old-name.example.ts.net:8443"] = true
 	f.set(t, sc)
-	if err := c.CloseFunnel(ctx, []int{8443}); err != nil {
+	if err := c.Release(ctx, state.Record{8443: {Funnel: true}}); err != nil {
 		t.Fatal(err)
 	}
 	sc = f.config(t)
@@ -618,8 +650,8 @@ func TestHandMadeServiceIsLeftAlone(t *testing.T) {
 	if sc.TCP[5173] == nil {
 		t.Error("the port itself should still be published")
 	}
-	if u, ok := c.ServiceURL(ctx, 5173); ok {
-		t.Errorf("ServiceURL = %q, but that name serves something else", u)
+	if g := c.rec[5173]; len(g.Services) != 0 {
+		t.Errorf("planned %+v, but that name serves something else", g.Services)
 	}
 
 	if err := c.Withdraw(ctx, []int{5173}); err != nil {
@@ -637,42 +669,28 @@ func TestHandMadeServiceIsLeftAlone(t *testing.T) {
 	}
 }
 
-// A later run, which never published the service itself, withdraws a stale port.
-func TestWithdrawInALaterRunStillTellsServicesApart(t *testing.T) {
+func TestReleaseLeavesAServiceTheUserChanged(t *testing.T) {
 	c, f := newClient(t)
-	c.Services = map[int]tailcfg.ServiceName{5173: "svc:web"}
-	ctx := context.Background()
 	f.set(t, handMadeService())
 	f.adverts = []string{"svc:web"}
-	if err := c.Withdraw(ctx, []int{5173}); err != nil {
+	rec := state.Record{5173: {Services: []state.Service{{Name: "svc:web", Advertised: true}}}}
+	if err := c.Release(context.Background(), rec); err != nil {
 		t.Fatal(err)
 	}
 	if f.config(t).Services["svc:web"] == nil || len(f.adverts) != 1 {
 		t.Fatalf("removed a hand-made service: %+v, adverts %v", f.config(t).Services, f.adverts)
 	}
+}
 
-	// The service the daemon wrote itself still goes.
-	f.set(t, &ipn.ServeConfig{})
-	f.adverts = nil
-	if err := c.Publish(ctx, []int{5173}); err != nil {
+func TestReleaseFinishesWhatWasCutShort(t *testing.T) {
+	c, f := newClient(t)
+	f.adverts = []string{"svc:web", "svc:by-hand"} // the serve config is clean already
+	rec := state.Record{5173: {Services: []state.Service{{Name: "svc:web", Advertised: true}}}}
+	if err := c.Release(context.Background(), rec); err != nil {
 		t.Fatal(err)
 	}
-	next := New()
-	next.lc.OmitAuth = true
-	next.lc.Dial = c.lc.Dial
-	next.Services = c.Services
-	left, ok := c.Service(5173)
-	if !ok || !left.Advertised {
-		t.Fatalf("Service = %+v, %v, want svc:web advertised by the daemon", left, ok)
-	}
-	if err := next.Restore(ctx, map[int]state.Service{5173: left}); err != nil {
-		t.Fatal(err)
-	}
-	if err := next.Withdraw(ctx, []int{5173}); err != nil {
-		t.Fatal(err)
-	}
-	if f.config(t).Services != nil || len(f.adverts) != 0 {
-		t.Fatalf("left the daemon's own service: %+v, adverts %v", f.config(t).Services, f.adverts)
+	if !reflect.DeepEqual(f.adverts, []string{"svc:by-hand"}) {
+		t.Fatalf("advertised %v, want only the user's", f.adverts)
 	}
 }
 
@@ -788,55 +806,32 @@ func TestWithdrawFindsAMappingUnderAnEarlierNodeName(t *testing.T) {
 	}
 }
 
-func TestRestoreTakesDownAServiceTheConfigDropped(t *testing.T) {
-	ctx := context.Background()
-	for name, services := range map[string]map[int]tailcfg.ServiceName{
-		"removed": nil,
-		"renamed": {5173: "svc:site"},
-	} {
-		c, f := newClient(t)
-		c.Services = map[int]tailcfg.ServiceName{5173: "svc:web"}
-		if err := c.Publish(ctx, []int{5173}); err != nil {
-			t.Fatal(err)
-		}
-		left, _ := c.Service(5173)
-		next := New()
-		next.lc.OmitAuth, next.lc.Dial = true, c.lc.Dial
-		next.Services = services
-		if err := next.Restore(ctx, map[int]state.Service{5173: left}); err != nil {
-			t.Fatal(err)
-		}
-		if f.config(t).Services["svc:web"] != nil || len(f.adverts) != 0 {
-			t.Errorf("%s: svc:web still up: adverts %v", name, f.adverts)
-		}
-		if f.config(t).TCP[5173] == nil {
-			t.Errorf("%s: the port's own mapping went too", name)
-		}
-	}
-}
-
-func TestServiceAdvertisedByHandStaysAdvertisedInALaterRun(t *testing.T) {
+func TestReleaseOfAServiceKeepsThePort(t *testing.T) {
 	ctx := context.Background()
 	c, f := newClient(t)
-	f.adverts = []string{"svc:web"}
 	c.Services = map[int]tailcfg.ServiceName{5173: "svc:web"}
 	if err := c.Publish(ctx, []int{5173}); err != nil {
 		t.Fatal(err)
 	}
-	left, _ := c.Service(5173)
-	next := New()
-	next.lc.OmitAuth, next.lc.Dial = true, c.lc.Dial
-	next.Services = c.Services
-	if err := next.Restore(ctx, map[int]state.Service{5173: left}); err != nil {
+	if err := c.Release(ctx, state.Record{5173: {Services: c.rec[5173].Services}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := next.Publish(ctx, []int{5173}); err != nil { // re-adopted
+	if f.config(t).Services != nil || len(f.adverts) != 0 {
+		t.Errorf("svc:web still up: adverts %v", f.adverts)
+	}
+	if f.config(t).TCP[5173] == nil {
+		t.Error("the port's own mapping went too")
+	}
+}
+
+func TestPublishPutsUpOnlyWhatWasPlanned(t *testing.T) {
+	c, f := newClient(t)
+	c.Funnel = map[int]bool{8443: true}
+	c.Services = map[int]tailcfg.ServiceName{8443: "svc:web"}
+	if err := c.Client.Publish(context.Background(), state.Record{8443: {Mapping: true}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := next.Withdraw(ctx, []int{5173}); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(f.adverts, []string{"svc:web"}) {
-		t.Fatalf("advertised %v, want the user's kept", f.adverts)
+	if sc := f.config(t); sc.AllowFunnel != nil || sc.Services != nil || len(f.adverts) != 0 {
+		t.Fatalf("published more than the plan: %+v, adverts %v", sc, f.adverts)
 	}
 }

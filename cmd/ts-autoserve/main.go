@@ -213,9 +213,9 @@ func statusCommand(cfgPath string, asJSON bool) error {
 	if err != nil && !errors.Is(err, state.ErrNoRecord) {
 		return err
 	}
-	managed := make(map[int]bool, len(rec.Ports))
-	for _, port := range rec.Ports {
-		managed[port] = true
+	managed := make(map[int]bool, len(rec))
+	for port, grant := range rec {
+		managed[port] = grant.Mapping
 	}
 	st, err := service.Status()
 	if err != nil {
@@ -362,7 +362,7 @@ func sources(ctx context.Context, cfg config.Docker) []discover.Source {
 
 // newDaemon makes the checks that decide whether the daemon may start at all,
 // gives pub the Funnel and Services settings they allow, and wires up the rest.
-func newDaemon(ctx context.Context, cfg config.Config, pub *tsserve.Client, dryRun bool) (*daemon.Daemon, error) {
+func newDaemon(ctx context.Context, cfg config.Config, pub *tsserve.Client, store *state.Store, dryRun bool) (*daemon.Daemon, error) {
 	host, err := pub.DNSName(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("%w (is tailscaled running, and does this user have serve permission? see README)", err)
@@ -384,7 +384,7 @@ func newDaemon(ctx context.Context, cfg config.Config, pub *tsserve.Client, dryR
 
 	d := daemon.New(cfg, sources(ctx, cfg.Docker), pub, nil)
 	d.DryRun = dryRun
-	d.Store = state.New(state.DefaultPath())
+	d.Store = store
 	// Probe the address Serve forwards to: answering there is what keeps the
 	// published URL from failing.
 	readyTimeout := time.Duration(*cfg.ReadyTimeout)
@@ -402,42 +402,64 @@ func newDaemon(ctx context.Context, cfg config.Config, pub *tsserve.Client, dryR
 }
 
 func run(cfgPath, mode string, once, dryRun bool) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return start(ctx, tsserve.New(), cfgPath, mode, once, dryRun)
+}
+
+func start(ctx context.Context, pub *tsserve.Client, cfgPath, mode string, once, dryRun bool) error {
+	store := state.New(state.DefaultPath())
+	if !dryRun {
+		if err := store.Lock(); err != nil {
+			return err
+		}
+	}
+	d, err := prepare(ctx, pub, store, cfgPath, mode, dryRun)
+	if err != nil {
+		if !dryRun {
+			if cleanup := daemon.Abandon(ctx, pub, store); cleanup != nil {
+				slog.Error("cannot withdraw what the last run left up; it may still be reachable", "err", cleanup)
+			}
+		}
+		return err
+	}
+	return execute(ctx, d, once)
+}
+
+// prepare reads the config and builds the daemon it describes.
+func prepare(ctx context.Context, pub *tsserve.Client, store *state.Store, cfgPath, mode string, dryRun bool) (*daemon.Daemon, error) {
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// -mode overrides the file for this run only; `service install -mode` is
 	// how a choice is made to stick.
 	if mode != "" {
 		if cfg.Mode, err = config.ParseMode(mode); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
 	// Before anything reads a token: the env file is where it may live.
 	if err := config.ApplyEnvFile(cfg.EnvFile); err != nil {
-		return err
+		return nil, err
 	}
 	notifiers, err := notify.FromConfig(cfg.Notify)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	messages, err := notify.ParseMessages(cfg.Notify.Messages)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	d, err := newDaemon(ctx, cfg, tsserve.New(), dryRun)
+	d, err := newDaemon(ctx, cfg, pub, store, dryRun)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	d.Notifiers = notifiers
 	d.Messages = messages
-
-	return execute(ctx, d, once)
+	return d, nil
 }
 
 func execute(ctx context.Context, d *daemon.Daemon, once bool) error {

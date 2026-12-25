@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"reflect"
 	"slices"
@@ -35,13 +36,6 @@ type Client struct {
 	// the service; Withdraw takes both back.
 	Services map[int]tailcfg.ServiceName
 
-	// Serve config records no author, so a service set up by hand exactly as
-	// this client would write it is taken for this client's. Advertising it is
-	// not: only what this client turned on, now or in a run Restore was told
-	// about, is ever turned off.
-	otherService map[tailcfg.ServiceName]bool // the name serves something else
-	advertised   map[tailcfg.ServiceName]bool // this client put it in the pref
-
 	lc      local.Client
 	dnsSuf  string // cached MagicDNS name, e.g. "laptop.example-tailnet.ts.net"
 	tailnet string // cached MagicDNS suffix, e.g. "example-tailnet.ts.net"
@@ -57,12 +51,7 @@ func NewAt(socket string) *Client {
 }
 
 // New returns a client bound to the local tailscaled.
-func New() *Client {
-	return &Client{
-		otherService: map[tailcfg.ServiceName]bool{},
-		advertised:   map[tailcfg.ServiceName]bool{},
-	}
-}
+func New() *Client { return &Client{} }
 
 // DNSName returns this node's MagicDNS name without the trailing dot.
 func (c *Client) DNSName(ctx context.Context) (string, error) {
@@ -94,7 +83,7 @@ func (c *Client) serviceHost(svc tailcfg.ServiceName) string {
 // ServiceURL is where a port given a service can also be reached.
 func (c *Client) ServiceURL(ctx context.Context, port int) (string, bool) {
 	svc, ok := c.Services[port]
-	if !ok || c.otherService[svc] {
+	if !ok {
 		return "", false
 	}
 	if _, err := c.DNSName(ctx); err != nil {
@@ -126,23 +115,64 @@ func (c *Client) URL(ctx context.Context, port int) (string, error) {
 	return fmt.Sprintf("https://%s:%d/", host, port), nil
 }
 
-// Publish serves https://<node>:<port>/ as a proxy to 127.0.0.1:<port>.
+// Plan reports what Publish would put up for these ports, for the caller to
+// write down first. A service whose name is taken is left out, and so is
+// advertising that is on already: neither is this client's to take back.
+func (c *Client) Plan(ctx context.Context, ports []int) (state.Record, error) {
+	rec := state.Record{}
+	for _, port := range ports {
+		rec[port] = state.Grant{Mapping: true, Funnel: c.Funnel[port]}
+	}
+	if len(c.servicesOf(ports)) == 0 {
+		return rec, nil
+	}
+	sc, err := c.lc.GetServeConfig(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("get serve config: %w", err)
+	}
+	if sc == nil {
+		sc = &ipn.ServeConfig{}
+	}
+	if _, err := c.DNSName(ctx); err != nil { // names the services too
+		return nil, err
+	}
+	prefs, err := c.lc.GetPrefs(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("get prefs: %w", err)
+	}
+	for _, port := range ports {
+		svc, ok := c.Services[port]
+		if !ok {
+			continue
+		}
+		if !c.serviceFree(sc, svc, port) {
+			slog.Warn("this service name already serves something else; leaving it, and publishing the port without it", "service", svc, "port", port)
+			continue
+		}
+		g := rec[port]
+		g.Services = []state.Service{{Name: svc.String(), Advertised: !slices.Contains(prefs.AdvertiseServices, svc.String())}}
+		rec[port] = g
+	}
+	return rec, nil
+}
+
+// Publish serves https://<node>:<port>/ as a proxy to 127.0.0.1:<port>, with
+// the Funnel and the services the plan gives each port and no others.
 //
 // Every port goes in on one read-modify-write: a service that opens five ports
 // at once is one round trip to tailscaled and one node update on the tailnet,
 // not five, and nothing the user changes in between can be clobbered halfway.
 //
-// An error does not mean nothing changed: advertising a service comes after the
-// write, so the ports may already be served, on Funnel too. The caller has to
-// treat them as possibly up.
-//
 // A port that already serves anything Publish would not have written belongs to
 // the user: nothing in the batch is published, and the error is a *TakenError.
+// Unless the error is an ErrNotWritten, the ports may be up all the same, on
+// Funnel too: advertising a service comes after the write.
 //
-// A service name that already serves something else is left as it is, with a
-// warning, and the port is published without it.
-func (c *Client) Publish(ctx context.Context, ports []int) error {
-	err := c.mutate(ctx, ports, func(sc *ipn.ServeConfig, hp ipn.HostPort, port int) error {
+// A service name the user took since the plan was made fails the whole batch,
+// for the caller to plan again.
+func (c *Client) Publish(ctx context.Context, plan state.Record) error {
+	var add []tailcfg.ServiceName
+	err := c.mutate(ctx, slices.Sorted(maps.Keys(plan)), func(sc *ipn.ServeConfig, hp ipn.HostPort, port int) error {
 		if !free(sc, port) && !written(sc, port) {
 			return &TakenError{Port: port}
 		}
@@ -155,27 +185,56 @@ func (c *Client) Publish(ctx context.Context, ports []int) error {
 			sc.Web = map[ipn.HostPort]*ipn.WebServerConfig{}
 		}
 		sc.Web[hp] = webConfig(port)
-		if c.Funnel[port] {
+		closeFunnel(sc, port)
+		if plan[port].Funnel {
 			if sc.AllowFunnel == nil {
 				sc.AllowFunnel = map[ipn.HostPort]bool{}
 			}
 			sc.AllowFunnel[hp] = true
-		} else {
+		}
+		for _, s := range plan[port].Services {
+			svc := tailcfg.ServiceName(s.Name)
+			if !c.serviceFree(sc, svc, port) {
+				return fmt.Errorf("service %s was taken since it was planned for port %d", svc, port)
+			}
+			if sc.Services == nil {
+				sc.Services = map[tailcfg.ServiceName]*ipn.ServiceConfig{}
+			}
+			sc.Services[svc] = c.serviceConfig(svc, port)
+			add = append(add, svc)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return c.advertise(ctx, add, nil)
+}
+
+// Release takes down what the record names, and nothing else. A mapping or a
+// service that is no longer what Publish wrote was changed by the user and
+// stays, but a Funnel the daemon opened is closed even then.
+// Releasing what is already gone is not an error.
+func (c *Client) Release(ctx context.Context, rec state.Record) error {
+	var gone []tailcfg.ServiceName
+	err := c.mutate(ctx, slices.Sorted(maps.Keys(rec)), func(sc *ipn.ServeConfig, _ ipn.HostPort, port int) error {
+		g := rec[port]
+		if g.Funnel {
 			closeFunnel(sc, port)
 		}
-		if svc, ok := c.Services[port]; ok {
-			switch existing := sc.Services[svc]; {
-			case existing == nil:
-				delete(c.otherService, svc)
-				if sc.Services == nil {
-					sc.Services = map[tailcfg.ServiceName]*ipn.ServiceConfig{}
-				}
-				sc.Services[svc] = c.serviceConfig(svc, port)
-			case reflect.DeepEqual(existing, c.serviceConfig(svc, port)):
-				delete(c.otherService, svc)
-			default:
-				c.otherService[svc] = true
-				slog.Warn("this service name already serves something else; leaving it, and publishing the port without it", "service", svc, "port", port)
+		if g.Mapping && written(sc, port) {
+			delete(sc.TCP, uint16(port))
+			removeWeb(sc, port)
+			closeFunnel(sc, port) // it would pass to whatever is served here next
+		}
+		for _, s := range g.Services {
+			svc := tailcfg.ServiceName(s.Name)
+			if !c.serviceFree(sc, svc, port) {
+				continue
+			}
+			delete(sc.Services, svc)
+			if s.Advertised {
+				gone = append(gone, svc)
 			}
 		}
 		return nil
@@ -183,7 +242,7 @@ func (c *Client) Publish(ctx context.Context, ports []int) error {
 	if err != nil {
 		return err
 	}
-	return c.advertise(ctx, c.servicesOf(ports), nil)
+	return c.advertise(ctx, nil, gone)
 }
 
 // TakenError says a port serves something this client did not write.
@@ -259,21 +318,25 @@ func (c *Client) serviceConfig(svc tailcfg.ServiceName, port int) *ipn.ServiceCo
 	}
 }
 
-// servicesOf lists the services of these ports that are this client's to manage.
 func (c *Client) servicesOf(ports []int) []tailcfg.ServiceName {
 	var out []tailcfg.ServiceName
 	for _, port := range ports {
-		if svc, ok := c.Services[port]; ok && !c.otherService[svc] {
+		if svc, ok := c.Services[port]; ok {
 			out = append(out, svc)
 		}
 	}
 	return out
 }
 
+// serviceFree reports that the name serves nothing, or what Publish would write.
+func (c *Client) serviceFree(sc *ipn.ServeConfig, svc tailcfg.ServiceName, port int) bool {
+	existing := sc.Services[svc]
+	return existing == nil || reflect.DeepEqual(existing, c.serviceConfig(svc, port))
+}
+
 // advertise adds and removes services in the node's AdvertiseServices pref,
-// which is what tells the tailnet this node is serving them. Services it is
-// not asked about stay as they are, and so does one already in the pref when it
-// was to be added: the user advertises it, port or no port.
+// which is what tells the tailnet this node is serving them. The others stay as
+// they are.
 func (c *Client) advertise(ctx context.Context, add, remove []tailcfg.ServiceName) error {
 	if len(add) == 0 && len(remove) == 0 {
 		return nil
@@ -289,15 +352,10 @@ func (c *Client) advertise(ctx context.Context, add, remove []tailcfg.ServiceNam
 		}
 	}
 	want = slices.DeleteFunc(want, func(s string) bool {
-		return slices.Contains(remove, tailcfg.ServiceName(s)) && c.advertised[tailcfg.ServiceName(s)]
+		return slices.Contains(remove, tailcfg.ServiceName(s))
 	})
 	if slices.Equal(want, prefs.AdvertiseServices) {
 		return nil
-	}
-	for _, svc := range add {
-		if !slices.Contains(prefs.AdvertiseServices, svc.String()) {
-			c.advertised[svc] = true
-		}
 	}
 	if _, err := c.lc.EditPrefs(ctx, &ipn.MaskedPrefs{
 		AdvertiseServicesSet: true,
@@ -326,81 +384,6 @@ func (c *Client) CheckFunnel(ctx context.Context, ports []int) error {
 		}
 	}
 	return nil
-}
-
-// Withdraw removes the mappings for these ports, leaving the rest of the
-// config alone. A mapping or a service that no longer is what Publish wrote was
-// changed by the user, and stays too.
-func (c *Client) Withdraw(ctx context.Context, ports []int) error {
-	err := c.mutate(ctx, ports, func(sc *ipn.ServeConfig, _ ipn.HostPort, port int) error {
-		switch {
-		case written(sc, port):
-			delete(sc.TCP, uint16(port))
-			removeWeb(sc, port)
-			closeFunnel(sc, port)
-		case free(sc, port):
-			closeFunnel(sc, port)
-		default:
-			slog.Warn("the mapping on this port was changed; leaving it", "port", port)
-		}
-		svc, ok := c.Services[port]
-		if !ok {
-			return nil
-		}
-		switch existing := sc.Services[svc]; {
-		case existing == nil:
-		case reflect.DeepEqual(existing, c.serviceConfig(svc, port)):
-			delete(sc.Services, svc)
-		default:
-			c.otherService[svc] = true
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	return c.advertise(ctx, nil, c.servicesOf(ports))
-}
-
-// Service reports the service Publish puts up with this port, and whether this
-// client is the one advertising it.
-func (c *Client) Service(port int) (state.Service, bool) {
-	svc, ok := c.Services[port]
-	if !ok || c.otherService[svc] {
-		return state.Service{}, false
-	}
-	return state.Service{Name: svc.String(), Advertised: c.advertised[svc]}, true
-}
-
-// Restore tells the client which services an earlier run left up. One the config
-// no longer gives to the same port is taken down: its name would otherwise go
-// on reaching whatever listens on that port next.
-func (c *Client) Restore(ctx context.Context, services map[int]state.Service) error {
-	var gone []tailcfg.ServiceName
-	var ports []int
-	for port, s := range services {
-		svc := tailcfg.ServiceName(s.Name)
-		if s.Advertised {
-			c.advertised[svc] = true
-		}
-		if c.Services[port] != svc {
-			ports = append(ports, port)
-		}
-	}
-	err := c.mutate(ctx, ports, func(sc *ipn.ServeConfig, _ ipn.HostPort, port int) error {
-		svc := tailcfg.ServiceName(services[port].Name)
-		existing := sc.Services[svc]
-		if existing != nil && !reflect.DeepEqual(existing, c.serviceConfig(svc, port)) {
-			return nil
-		}
-		delete(sc.Services, svc)
-		gone = append(gone, svc)
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	return c.advertise(ctx, nil, gone)
 }
 
 // closeFunnel matches on the port alone: an entry written under an earlier name
@@ -438,15 +421,6 @@ func (c *Client) Funnelled(ctx context.Context) (map[int]bool, error) {
 		}
 	}
 	return out, nil
-}
-
-// CloseFunnel takes these ports off the internet. Their mappings stay, reachable
-// from the tailnet.
-func (c *Client) CloseFunnel(ctx context.Context, ports []int) error {
-	return c.mutate(ctx, ports, func(sc *ipn.ServeConfig, _ ipn.HostPort, port int) error {
-		closeFunnel(sc, port)
-		return nil
-	})
 }
 
 // Published reports the ports this node currently serves, over any protocol: a

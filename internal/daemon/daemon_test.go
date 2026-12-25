@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -27,10 +28,9 @@ type fakePub struct {
 	withdraws    []int
 	failPort     int   // Publish fails having written nothing
 	partial      bool  // Publish writes the mapping, then fails: a failed advertise
-	withdrawErr  error // Withdraw fails having written nothing
+	withdrawErr  error // Release fails having written nothing
 	onPublish    func([]int)
 	closed       []int
-	closeErr     error
 	funnelledErr error
 	calls        int // Publish calls, to prove a batch is one round trip
 }
@@ -39,11 +39,11 @@ func newFakePub() *fakePub {
 	return &fakePub{published: map[int]bool{}, public: map[int]bool{}}
 }
 
-func (f *fakePub) write(ports []int) {
-	for _, port := range ports {
+func (f *fakePub) write(plan state.Record) {
+	for _, port := range slices.Sorted(maps.Keys(plan)) {
 		f.published[port] = true
 		f.publishes = append(f.publishes, port)
-		if f.funnel[port] {
+		if plan[port].Funnel {
 			f.public[port] = true
 		} else {
 			delete(f.public, port)
@@ -51,31 +51,43 @@ func (f *fakePub) write(ports []int) {
 	}
 }
 
-func (f *fakePub) Publish(_ context.Context, ports []int) error {
+func (f *fakePub) Plan(_ context.Context, ports []int) (state.Record, error) {
+	rec := state.Record{}
+	for _, port := range ports {
+		rec[port] = state.Grant{Mapping: true, Funnel: f.funnel[port]}
+	}
+	return rec, nil
+}
+
+func (f *fakePub) Publish(_ context.Context, plan state.Record) error {
 	f.calls++
 	if f.onPublish != nil {
-		f.onPublish(ports)
+		f.onPublish(slices.Sorted(maps.Keys(plan)))
 	}
-	for _, port := range ports {
-		if port == f.failPort {
-			return fmt.Errorf("boom")
-		}
+	if _, ok := plan[f.failPort]; ok {
+		return fmt.Errorf("boom")
 	}
-	f.write(ports)
+	f.write(plan)
 	if f.partial {
 		return fmt.Errorf("advertise services: boom")
 	}
 	return nil
 }
 
-func (f *fakePub) Withdraw(_ context.Context, ports []int) error {
+func (f *fakePub) Release(_ context.Context, rec state.Record) error {
 	if f.withdrawErr != nil {
 		return f.withdrawErr
 	}
-	for _, port := range ports {
-		delete(f.published, port)
-		delete(f.public, port)
-		f.withdraws = append(f.withdraws, port)
+	for _, port := range slices.Sorted(maps.Keys(rec)) {
+		if rec[port].Funnel || rec[port].Mapping {
+			delete(f.public, port)
+		}
+		if rec[port].Mapping {
+			delete(f.published, port)
+			f.withdraws = append(f.withdraws, port)
+		} else if rec[port].Funnel {
+			f.closed = append(f.closed, port)
+		}
 	}
 	return nil
 }
@@ -89,17 +101,6 @@ func (f *fakePub) Funnelled(context.Context) (map[int]bool, error) {
 		out[p] = true
 	}
 	return out, nil
-}
-
-func (f *fakePub) CloseFunnel(_ context.Context, ports []int) error {
-	if f.closeErr != nil {
-		return f.closeErr
-	}
-	for _, port := range ports {
-		delete(f.public, port)
-		f.closed = append(f.closed, port)
-	}
-	return nil
 }
 
 func (f *fakePub) Published(context.Context) (map[int]bool, error) {
@@ -116,10 +117,9 @@ func (f *fakePub) URL(_ context.Context, port int) (string, error) {
 
 // fakeStore stands in for the state file: what the last run published.
 type fakeStore struct {
-	ports []int
-	last  state.Record // what the last run left besides ports
+	ports []int        // recorded as plain mappings, besides rec
 	rec   state.Record // the last record written
-	saved []int        // its ports, and those still to be closed
+	saved []int        // its ports
 	saves int
 	err   error
 	// saveErr fails every write, leaving the file as it was.
@@ -128,10 +128,13 @@ type fakeStore struct {
 
 func (f *fakeStore) Load() (state.Record, error) {
 	if f.err != nil {
-		return state.Record{}, f.err
+		return nil, f.err
 	}
-	rec := f.last
-	rec.Ports = append([]int(nil), f.ports...)
+	rec := state.Record{}
+	for _, port := range f.ports {
+		rec[port] = state.Grant{Mapping: true}
+	}
+	maps.Copy(rec, f.rec)
 	return rec, nil
 }
 
@@ -139,11 +142,8 @@ func (f *fakeStore) Save(rec state.Record) error {
 	if f.saveErr != nil {
 		return f.saveErr
 	}
-	f.rec, f.last = rec, rec
-	f.saved = append(append([]int(nil), rec.Ports...), rec.Closing...)
-	slices.Sort(f.saved)
-	f.saved = slices.Compact(f.saved)          // a port can be in both
-	f.ports = append([]int(nil), rec.Ports...) // the next run reads what this one wrote
+	f.ports, f.rec = nil, rec
+	f.saved = slices.Sorted(maps.Keys(rec))
 	f.saves++
 	return nil
 }
@@ -500,7 +500,7 @@ func TestFailedStaleWithdrawIsNotForgotten(t *testing.T) {
 	pub := newFakePub()
 	pub.published[8443], pub.public[8443] = true, true
 	pub.withdrawErr = fmt.Errorf("tailscaled busy")
-	store := &fakeStore{ports: []int{8443}, last: state.Record{Funnel: []int{8443}}}
+	store := &fakeStore{rec: state.Record{8443: {Mapping: true, Funnel: true}}}
 	d := New(testConfig(t), []discover.Source{src}, pub, nil)
 	d.Store = store
 	if err := d.reclaim(ctx); err != nil {
@@ -532,7 +532,7 @@ func TestFailedRefreshDoesNotLeaveTheOldFunnelFlag(t *testing.T) {
 	pub.failPort = 8443
 	pub.withdrawErr = fmt.Errorf("tailscaled busy")
 	d := New(cfg, []discover.Source{src}, pub, nil)
-	d.Store = &fakeStore{ports: []int{8443}, last: state.Record{Funnel: []int{8443}}}
+	d.Store = &fakeStore{rec: state.Record{8443: {Mapping: true, Funnel: true}}}
 	if err := d.reclaim(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -812,7 +812,7 @@ func TestFailedFunnelCloseIsRetried(t *testing.T) {
 	ctx := context.Background()
 	pub := newFakePub()
 	pub.published[8443], pub.public[8443] = true, true
-	pub.closeErr = fmt.Errorf("tailscaled busy")
+	pub.withdrawErr = fmt.Errorf("tailscaled busy")
 	store := &fakeStore{err: errCorrupt}
 	d := New(testConfig(t), []discover.Source{&fakeSource{}}, pub, nil)
 	d.Store = store
@@ -822,7 +822,7 @@ func TestFailedFunnelCloseIsRetried(t *testing.T) {
 	if len(store.saved) != 1 || store.saved[0] != 8443 {
 		t.Fatalf("state = %v, want 8443 kept until it is closed", store.saved)
 	}
-	pub.closeErr = nil
+	pub.withdrawErr = nil
 	if err := d.Poll(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -1786,7 +1786,7 @@ func TestReclaimRewritesReAdoptedMappings(t *testing.T) {
 	cfg.Range, _ = portset.Parse([]string{"8443"})
 	pub.public[8443] = true
 	d := New(cfg, []discover.Source{src}, pub, nil)
-	d.Store = &fakeStore{ports: []int{8443}, last: state.Record{Funnel: []int{8443}}}
+	d.Store = &fakeStore{rec: state.Record{8443: {Mapping: true, Funnel: true}}}
 	if err := d.reclaim(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -1802,6 +1802,17 @@ func TestReclaimRewritesReAdoptedMappings(t *testing.T) {
 type namingPub struct {
 	*fakePub
 	names map[int]string
+}
+
+func (n namingPub) Plan(ctx context.Context, ports []int) (state.Record, error) {
+	rec, err := n.fakePub.Plan(ctx, ports)
+	for port := range n.names {
+		if g, ok := rec[port]; ok {
+			g.Services = []state.Service{{Name: "svc:web"}}
+			rec[port] = g
+		}
+	}
+	return rec, err
 }
 
 func (n namingPub) ServiceURL(_ context.Context, port int) (string, bool) {
@@ -1939,23 +1950,20 @@ type refusingPub struct {
 	err error
 }
 
-func (p *refusingPub) Publish(ctx context.Context, ports []int) error {
-	if slices.Contains(ports, 3000) {
+func (p *refusingPub) Publish(ctx context.Context, plan state.Record) error {
+	if _, ok := plan[3000]; ok {
 		return p.err
 	}
-	return p.fakePub.Publish(ctx, ports)
+	return p.fakePub.Publish(ctx, plan)
 }
 
-// Withdraw leaves port 3000 up, as the real client does with a changed mapping.
-func (p *refusingPub) Withdraw(ctx context.Context, ports []int) error {
+// Release leaves the mapping of port 3000 up, as the real client does with one
+// the user changed.
+func (p *refusingPub) Release(ctx context.Context, rec state.Record) error {
 	was := p.published[3000]
-	open := p.public[3000]
-	err := p.fakePub.Withdraw(ctx, ports)
+	err := p.fakePub.Release(ctx, rec)
 	if was {
 		p.published[3000] = true
-	}
-	if open {
-		p.public[3000] = true
 	}
 	return err
 }
@@ -1984,18 +1992,18 @@ func TestPendingFunnelCloseDoesNotClaimTheMapping(t *testing.T) {
 	ctx := context.Background()
 	pub := newFakePub()
 	pub.published[8443], pub.public[8443] = true, true
-	pub.closeErr = fmt.Errorf("tailscaled busy")
+	pub.withdrawErr = fmt.Errorf("tailscaled busy")
 	store := &fakeStore{err: errCorrupt}
 	first := New(testConfig(t), []discover.Source{&fakeSource{}}, pub, nil)
 	first.Store = store
 	if err := first.reclaim(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if len(store.rec.Closing) != 1 || len(store.rec.Ports) != 0 {
+	if g := store.rec[8443]; len(store.rec) != 1 || g.Mapping || !g.Funnel {
 		t.Fatalf("state = %+v, want 8443 only as still to be closed", store.rec)
 	}
 
-	pub.closeErr, store.err = nil, nil
+	pub.withdrawErr, store.err = nil, nil
 	next := New(testConfig(t), []discover.Source{&fakeSource{}}, pub, nil)
 	next.Store = store
 	if err := next.reclaim(ctx); err != nil {
@@ -2082,15 +2090,15 @@ func TestOurFunnelIsClosedOnAMappingTheUserTookOver(t *testing.T) {
 	inner.published[3000], inner.public[3000] = true, true
 	pub := &refusingPub{fakePub: inner, err: &tsserve.TakenError{Port: 3000}}
 	d := New(cfg, []discover.Source{&fakeSource{ports: []int{3000}}}, pub, nil)
-	d.Store = &fakeStore{ports: []int{3000}, last: state.Record{Funnel: []int{3000}}}
+	d.Store = &fakeStore{rec: state.Record{3000: {Mapping: true, Funnel: true}}}
 	if err := d.reclaim(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.Poll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(inner.withdraws, 3000) {
-		t.Error("a service of the port was not taken back")
+	if d.owned[3000] != nil || !d.foreign[3000] {
+		t.Error("still taken for the daemon's")
 	}
 	if inner.public[3000] || !inner.published[3000] {
 		t.Fatalf("public %v, published %v, want Funnel off and the mapping kept", inner.public, inner.published)
@@ -2100,13 +2108,19 @@ func TestOurFunnelIsClosedOnAMappingTheUserTookOver(t *testing.T) {
 // keeperPub is a fakePub with a service on every port.
 type keeperPub struct{ *fakePub }
 
-func (keeperPub) Service(int) (state.Service, bool)                    { return state.Service{Name: "svc:web"}, true }
-func (keeperPub) Restore(context.Context, map[int]state.Service) error { return nil }
+func (p keeperPub) Plan(ctx context.Context, ports []int) (state.Record, error) {
+	rec, err := p.fakePub.Plan(ctx, ports)
+	for port, g := range rec {
+		g.Services = []state.Service{{Name: "svc:web"}}
+		rec[port] = g
+	}
+	return rec, err
+}
 
 func TestServiceOutlivingItsPortIsWithdrawn(t *testing.T) {
 	pub := keeperPub{newFakePub()}
 	d := New(testConfig(t), []discover.Source{&fakeSource{}}, pub, nil)
-	d.Store = &fakeStore{ports: []int{5173}, last: state.Record{Services: map[int]state.Service{5173: {Name: "svc:web"}}}}
+	d.Store = &fakeStore{rec: state.Record{5173: {Mapping: true, Services: []state.Service{{Name: "svc:web"}}}}}
 	if err := d.reclaim(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -2120,7 +2134,7 @@ func TestReAdoptedServiceIsRecordedBeforeItGoesUp(t *testing.T) {
 	inner.published[5173] = true
 	store := &fakeStore{ports: []int{5173}} // from before services
 	inner.onPublish = func([]int) {
-		if store.rec.Services[5173].Name != "svc:web" {
+		if s := store.rec[5173].Services; len(s) != 1 || s[0].Name != "svc:web" {
 			t.Errorf("state = %+v while the service goes up", store.rec)
 		}
 	}
@@ -2138,9 +2152,9 @@ func TestStalePortsStayRecordedUntilTheyAreGone(t *testing.T) {
 	cfg := testConfig(t)
 	pub := newFakePub()
 	pub.published[3000], pub.published[8443], pub.public[8443] = true, true, true
-	store := &fakeStore{ports: []int{3000, 8443}, last: state.Record{Funnel: []int{8443}}}
+	store := &fakeStore{ports: []int{3000}, rec: state.Record{8443: {Mapping: true, Funnel: true}}}
 	pub.onPublish = func([]int) { // a crash here leaves the next run this file
-		if !slices.Contains(store.rec.Ports, 8443) || !slices.Contains(store.rec.Funnel, 8443) {
+		if pub.public[8443] && !store.rec[8443].Funnel {
 			t.Errorf("state = %+v, forgets 8443 while it is still public", store.rec)
 		}
 	}
@@ -2149,7 +2163,7 @@ func TestStalePortsStayRecordedUntilTheyAreGone(t *testing.T) {
 	if err := d.reclaim(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if pub.calls != 1 || pub.published[8443] || slices.Contains(store.rec.Ports, 8443) {
+	if pub.calls != 1 || pub.published[8443] || len(store.rec) != 1 {
 		t.Fatalf("published %v, state %+v", pub.published, store.rec)
 	}
 }
@@ -2158,7 +2172,7 @@ func TestDryRunClosesNoPendingFunnel(t *testing.T) {
 	pub := newFakePub()
 	pub.published[8443], pub.public[8443] = true, true
 	d := New(testConfig(t), []discover.Source{&fakeSource{}}, pub, nil)
-	d.Store = &fakeStore{last: state.Record{Closing: []int{8443}}}
+	d.Store = &fakeStore{rec: state.Record{8443: {Funnel: true}}}
 	d.DryRun = true
 	if err := d.Once(context.Background()); err != nil {
 		t.Fatal(err)
@@ -2173,7 +2187,7 @@ func TestStaleFunnelIsClosedEvenIfTheMappingIsLeft(t *testing.T) {
 	inner.published[3000], inner.public[3000] = true, true
 	pub := &refusingPub{fakePub: inner} // Withdraw leaves 3000, edited by the user
 	d := New(testConfig(t), []discover.Source{&fakeSource{}}, pub, nil)
-	d.Store = &fakeStore{ports: []int{3000}, last: state.Record{Funnel: []int{3000}}}
+	d.Store = &fakeStore{rec: state.Record{3000: {Mapping: true, Funnel: true}}}
 	if err := d.Once(context.Background()); err != nil {
 		t.Fatal(err)
 	}

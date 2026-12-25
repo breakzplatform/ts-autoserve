@@ -160,8 +160,9 @@ The rules are strict on purpose:
 - **Off when you take it out.** Remove a port from the list and restart: a
   mapping the daemon re-adopts is written again, tailnet-only.
 - **Not gone if the daemon is killed.** Nothing withdraws a Funnel mapping after
-  `SIGKILL` or a crash until the daemon starts again. If it won't, check
-  `tailscale funnel status`.
+  `SIGKILL` or a crash until the daemon starts again. A start that is refused,
+  over an invalid config for instance, withdraws what the last run left too. If
+  tailscaled itself isn't answering, check `tailscale funnel status` later.
 - **Checked against the serve config at startup.** The daemon reads what is
   really public, not only its state file. A public port its state file doesn't
   name is yours: it stays, and the log and a `warning` notification name it. No
@@ -473,7 +474,7 @@ watching it work before you hand it to the OS.
 |---|---|
 | `-config PATH` | config file (default: first path that exists, see above) |
 | `-mode MODE` | `dev`, `agent`, `both` or `all`; overrides the config for this run, and on `service install` is written to the config |
-| `-once` | single pass, then exit |
+| `-once` | single pass, then exit; refused while a daemon is running |
 | `-dry-run` | report what would change, change nothing |
 | `-v` | debug logging |
 | `-json` | with `status`: print JSON instead of text |

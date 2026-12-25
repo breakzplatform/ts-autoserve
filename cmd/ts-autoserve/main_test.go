@@ -63,6 +63,16 @@ type fakeTailscaled struct {
 	adverts   []string
 	prefsFail bool
 	serve     []byte
+	power     *power // nil: never dies
+	onWrite   func() // called with mu held, after every change
+}
+
+func (f *fakeTailscaled) spend() bool { return f.power == nil || f.power.spend() }
+
+func (f *fakeTailscaled) wrote() {
+	if f.onWrite != nil {
+		f.onWrite()
+	}
 }
 
 func etag(b []byte) string {
@@ -88,17 +98,18 @@ func (f *fakeTailscaled) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"CurrentTailnet": map[string]any{"MagicDNSSuffix": "example-tailnet.ts.net"},
 		})
 	case "/localapi/v0/prefs":
-		if f.prefsFail {
-			http.Error(w, "prefs refused", http.StatusInternalServerError)
-			return
-		}
 		if r.Method == http.MethodPatch {
+			if f.prefsFail || !f.spend() {
+				http.Error(w, "prefs refused", http.StatusInternalServerError)
+				return
+			}
 			var mp ipn.MaskedPrefs
 			if err := json.NewDecoder(r.Body).Decode(&mp); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
 			f.adverts = mp.AdvertiseServices
+			f.wrote()
 		}
 		json.NewEncoder(w).Encode(ipn.Prefs{AdvertiseServices: f.adverts})
 	case "/localapi/v0/serve-config":
@@ -111,7 +122,12 @@ func (f *fakeTailscaled) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "etag mismatch", http.StatusPreconditionFailed)
 				return
 			}
+			if !f.spend() {
+				http.Error(w, "the daemon is dead", http.StatusInternalServerError)
+				return
+			}
 			f.serve, _ = io.ReadAll(r.Body)
+			f.wrote()
 		}
 	default:
 		http.NotFound(w, r)
@@ -132,9 +148,14 @@ func (f *fakeTailscaled) config(t *testing.T) ipn.ServeConfig {
 	return *sc
 }
 
-// startDaemon writes yaml as the config, keeps the state file in a temp dir, and
-// goes through the same wiring run does.
 func startDaemon(t *testing.T, f *fakeTailscaled, yaml string) (*daemon.Daemon, error) {
+	t.Helper()
+	dir, pub := f.connect(t)
+	return prepare(context.Background(), pub, state.New(state.DefaultPath()), writeConfig(t, dir, yaml), "", false)
+}
+
+// connect serves f on a unix socket, with a state directory of its own.
+func (f *fakeTailscaled) connect(t *testing.T) (string, *tsserve.Client) {
 	t.Helper()
 	if f.serve == nil {
 		f.serve = []byte("null")
@@ -154,16 +175,16 @@ func startDaemon(t *testing.T, f *fakeTailscaled, yaml string) (*daemon.Daemon, 
 	srv.Listener = ln
 	srv.Start()
 	t.Cleanup(srv.Close)
+	return dir, tsserve.NewAt(socket)
+}
 
+func writeConfig(t *testing.T, dir, yaml string) string {
+	t.Helper()
 	path := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(path, []byte("docker: {enabled: false}\n"+yaml), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := config.Load(path)
-	if err != nil {
-		t.Fatalf("config.Load: %v", err)
-	}
-	return newDaemon(context.Background(), cfg, tsserve.NewAt(socket), false)
+	return path
 }
 
 type listening []int
@@ -283,17 +304,17 @@ func TestStartupClosesWhatIsNoLongerWanted(t *testing.T) {
 		wantOpen  bool
 	}{
 		{"recorded, off the list, still running", func(t *testing.T) {
-			if err := state.New(statePath()).Save(state.Record{Ports: []int{8443}, Funnel: []int{8443}}); err != nil {
+			if err := state.New(statePath()).Save(state.Record{8443: {Mapping: true, Funnel: true}}); err != nil {
 				t.Fatal(err)
 			}
 		}, listening{8443}, true, false},
 		{"recorded, server stopped", func(t *testing.T) {
-			if err := state.New(statePath()).Save(state.Record{Ports: []int{8443}, Funnel: []int{8443}}); err != nil {
+			if err := state.New(statePath()).Save(state.Record{8443: {Mapping: true, Funnel: true}}); err != nil {
 				t.Fatal(err)
 			}
 		}, nil, false, false},
 		{"published by the last run, opened by hand since", func(t *testing.T) {
-			if err := state.New(statePath()).Save(state.Record{Ports: []int{8443}}); err != nil {
+			if err := state.New(statePath()).Save(state.Record{8443: {Mapping: true}}); err != nil {
 				t.Fatal(err)
 			}
 		}, nil, true, true},
@@ -307,7 +328,7 @@ func TestStartupClosesWhatIsNoLongerWanted(t *testing.T) {
 			}
 		}, nil, true, false},
 		{"recorded file names something else: the user's", func(t *testing.T) {
-			if err := state.New(statePath()).Save(state.Record{Ports: []int{3000}}); err != nil {
+			if err := state.New(statePath()).Save(state.Record{3000: {Mapping: true}}); err != nil {
 				t.Fatal(err)
 			}
 		}, nil, true, true},
@@ -342,7 +363,7 @@ func TestOnceKeepsTheLastRunsPorts(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := state.New(state.DefaultPath())
-	if err := store.Save(state.Record{Ports: []int{3000}}); err != nil {
+	if err := store.Save(state.Record{3000: {Mapping: true}}); err != nil {
 		t.Fatal(err)
 	}
 	f.serve = []byte(`{"TCP":{"3000":{"HTTPS":true}},"Web":{"laptop.example-tailnet.ts.net:3000":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}}}}`)
@@ -354,7 +375,7 @@ func TestOnceKeepsTheLastRunsPorts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []int{3000, 5173}; !reflect.DeepEqual(got.Ports, want) {
+	if want := (state.Record{3000: {Mapping: true}, 5173: {Mapping: true}}); !reflect.DeepEqual(got, want) {
 		t.Fatalf("state = %v, want %v", got, want)
 	}
 }

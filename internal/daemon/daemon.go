@@ -22,16 +22,20 @@ import (
 
 // Publisher is the part of the tailnet client the daemon needs.
 type Publisher interface {
-	// Publish writes nothing if one of the ports turns out to be the user's,
-	// and says which with a *tsserve.TakenError.
-	Publish(ctx context.Context, ports []int) error
-	Withdraw(ctx context.Context, ports []int) error
+	// Plan reports what Publish would put up for these ports. It is written to
+	// the Store before Publish is called.
+	Plan(ctx context.Context, ports []int) (state.Record, error)
+	// Publish puts up exactly what the plan says. It writes nothing if one of
+	// the ports turns out to be the user's, and says which with a
+	// *tsserve.TakenError.
+	Publish(ctx context.Context, plan state.Record) error
+	// Release takes down what the record names, except what the user has
+	// changed since. It can be repeated.
+	Release(ctx context.Context, rec state.Record) error
 	Published(ctx context.Context) (map[int]bool, error)
 	// Funnelled reports the ports the serve config opens to the internet,
 	// whatever made them so.
 	Funnelled(ctx context.Context) (map[int]bool, error)
-	// CloseFunnel takes these ports off the internet and leaves their mappings.
-	CloseFunnel(ctx context.Context, ports []int) error
 	URL(ctx context.Context, port int) (string, error)
 }
 
@@ -39,16 +43,6 @@ type Publisher interface {
 // Tailscale Service; the "up" notification carries that URL too.
 type ServiceNamer interface {
 	ServiceURL(ctx context.Context, port int) (string, bool)
-}
-
-// ServiceKeeper is a Publisher whose services have to be told apart from the
-// user's by a later run.
-type ServiceKeeper interface {
-	// Service reports the service that goes up with this port.
-	Service(port int) (state.Service, bool)
-	// Restore takes over the services an earlier run left, and takes down those
-	// the config no longer asks for.
-	Restore(ctx context.Context, services map[int]state.Service) error
 }
 
 // Refresher is a Source that answers from a cache and can be told not to.
@@ -81,16 +75,13 @@ type Daemon struct {
 	// fails. Nil publishes a port as soon as it listens.
 	Ready func(ctx context.Context, port int) bool
 
-	spawned  func(pid int) bool    // the ancestry walk; agent.Detector.Spawned
-	ancestry map[process]bool      // spawned's verdict, for processes still listening
-	owned    map[int]*entry        // ports this daemon published, by port
-	foreign  map[int]bool          // published by someone else: never ours to touch
-	waiting  map[int]*wait         // listening but not answering yet
-	failing  map[string]bool       // sources whose last answer was an error
-	closing  map[int]bool          // foreign, public, and Funnel not off yet
-	unnamed  map[int]*unnamed      // host ports that may be Docker's proxy
-	left     map[int]state.Service // services of an earlier run still to take down
-	opened   map[int]bool          // Funnel ports of an earlier run, until rewritten under this config
+	spawned  func(pid int) bool // the ancestry walk; agent.Detector.Spawned
+	ancestry map[process]bool   // spawned's verdict, for processes still listening
+	owned    map[int]*entry     // what this daemon put up, or was about to, by port
+	foreign  map[int]bool       // published by someone else: never ours to touch
+	waiting  map[int]*wait      // listening but not answering yet
+	failing  map[string]bool    // sources whose last answer was an error
+	unnamed  map[int]*unnamed   // host ports that may be Docker's proxy
 	now      func() time.Time
 	started  bool
 	dirty    bool // owned changed since the state file was last written
@@ -137,10 +128,12 @@ type entry struct {
 	proc    string
 	source  string
 	missing int // consecutive polls without the port
-	// unconfirmed marks a mapping left in an unknown shape by a write that
-	// failed partway. It may be up, and may be public, so it stays the daemon's
-	// to clean up: it is withdrawn before anything else happens to the port.
-	unconfirmed bool
+	// grant is what there is to take down. The state file says the same, and
+	// says it first when something goes up and last when it goes.
+	grant state.Grant
+	// leaving marks a grant that has to go before anything else happens to the
+	// port: its server is gone, or a failed write left it in an unknown shape.
+	leaving bool
 }
 
 // New returns a daemon ready to run.
@@ -156,7 +149,6 @@ func New(cfg config.Config, srcs []discover.Source, pub Publisher, ns []notify.N
 		foreign:   map[int]bool{},
 		waiting:   map[int]*wait{},
 		failing:   map[string]bool{},
-		closing:   map[int]bool{},
 		unnamed:   map[int]*unnamed{},
 		now:       time.Now,
 	}
@@ -225,21 +217,21 @@ func (d *Daemon) watch(ctx context.Context) <-chan struct{} {
 
 // reclaim sorts out what is already in the serve config at startup.
 //
-// Only the ports the last run wrote down are the daemon's to clean up. One of
-// those that is still listening is re-adopted; one whose server is gone is
-// litter from a run that died, and goes. Everything else in the config belongs
-// to the user -- a `tailscale serve` is persistent, and the server behind it is
-// often stopped at the moment this daemon starts, so "nothing is listening on
-// it" says nothing about who put it there. Those are remembered as foreign:
-// never published over, never withdrawn.
+// Only what the last run wrote down is the daemon's to clean up, part by part:
+// a mapping, the Funnel on it and the services leading to it. A port that is
+// still listening is re-adopted; the rest is litter from a run that died, and
+// goes. Everything else in the config belongs to the user -- a `tailscale
+// serve` is persistent, and the server behind it is often stopped at the moment
+// this daemon starts, so "nothing is listening on it" says nothing about who put
+// it there. Those are remembered as foreign: never published over, never
+// withdrawn.
 //
-// A port open to the internet is held to more. Ports are written down before
-// they are published, so a public mapping the state file does not name is
-// really the user's: it stays, with a warning naming it. A missing file counts
-// as an empty one: every fresh install starts without it, and a Funnel there is
-// almost always one the user opened by hand. Only a file that exists but cannot
-// be read leaves nothing to show who made a public mapping, and being wrong in
-// that direction is the expensive one, so it stops being public unless
+// The record is written before anything goes up, so a public port it does not
+// name is really the user's: it stays, with a warning naming it. A missing file
+// counts as an empty one: every fresh install starts without it, and a Funnel
+// there is almost always one the user opened by hand. Only a file that exists
+// but cannot be read leaves nothing to show who made a public mapping, and being
+// wrong in that direction is the expensive one, so it stops being public unless
 // funnel_ports asks for it: Funnel goes off, the tailnet mapping stays, and the
 // owner is told.
 func (d *Daemon) reclaim(ctx context.Context) error {
@@ -252,137 +244,77 @@ func (d *Daemon) reclaim(ctx context.Context) error {
 		return err
 	}
 	rec, err := d.remembered()
-	mine, opened := set(rec.Ports), set(rec.Funnel)
-	d.opened = opened
 	recorded := (err == nil || errors.Is(err, state.ErrNoRecord)) && d.Store != nil
 	if err != nil && !errors.Is(err, state.ErrNoRecord) {
 		slog.Warn("cannot read state; no mapping found now can be shown to be this daemon's", "err", err)
 	}
 	listening, err := d.listening(ctx)
 	if err != nil {
-		return err
+		if d.Store == nil || d.DryRun {
+			return err
+		}
+		return errors.Join(err, Abandon(ctx, d.Pub, d.Store))
 	}
-
-	d.restoreServices(ctx, rec.Services)
 
 	found := maps.Clone(published)
 	maps.Copy(found, public) // a Funnel flag can outlive its HTTPS mapping
-	var stale, unclaimed []int
-	for port := range found {
-		if !mine[port] && (recorded || !public[port] || !d.Cfg.Funnel[port]) {
-			d.foreign[port] = true
-			switch {
-			case public[port] && slices.Contains(rec.Closing, port):
-				d.closing[port] = true
-			case public[port] && recorded:
-				d.warn(ctx, port, fmt.Sprintf("port %d is open to the PUBLIC INTERNET through Funnel on a mapping ts-autoserve did not create, so it is left as it is. To close it: tailscale funnel --https=%d off", port, port))
-			case public[port]:
-				unclaimed = append(unclaimed, port)
+	for port := range rec {
+		found[port] = true
+	}
+	var kept []int
+	for _, port := range slices.Sorted(maps.Keys(found)) {
+		grant, mine := rec[port]
+		if !mine {
+			if !public[port] {
+				d.foreign[port] = true
+				continue
 			}
-			continue
+			if recorded {
+				d.foreign[port] = true
+				d.warn(ctx, port, fmt.Sprintf("port %d is open to the PUBLIC INTERNET through Funnel on a mapping ts-autoserve did not create, so it is left as it is. To close it: tailscale funnel --https=%d off", port, port))
+				continue
+			}
+			grant = state.Grant{Funnel: true}
+			if d.Cfg.Funnel[port] {
+				grant.Mapping = true
+				d.warn(ctx, port, fmt.Sprintf("port %d is open to the PUBLIC INTERNET through Funnel, and with an unreadable state file nothing shows who opened it. funnel_ports lists it, so ts-autoserve takes it over: it stays public while its server runs, and goes when the server stops.", port))
+			} else {
+				d.foreign[port] = true
+				d.warn(ctx, port, fmt.Sprintf("port %d was open to the PUBLIC INTERNET through Funnel, and with an unreadable state file nothing shows who opened it. ts-autoserve is turning Funnel off for it and leaving the tailnet mapping. If you meant it to be public, open it again with tailscale funnel, or list it in funnel_ports; a mapping you open from now on is left alone.", port))
+			}
 		}
-		if !mine[port] {
-			d.warn(ctx, port, fmt.Sprintf("port %d is open to the PUBLIC INTERNET through Funnel, and with an unreadable state file nothing shows who opened it. funnel_ports lists it, so ts-autoserve takes it over: it stays public while its server runs, and goes when the server stops.", port))
-		}
-		if mine[port] && public[port] && !opened[port] {
-			// The state file names every port before it goes public, so this
-			// Funnel is the user's, and with it the mapping.
+		if mine && public[port] && !grant.Funnel {
+			// The record names every port before it goes public, so this Funnel
+			// is the user's, and with it the mapping. A service is not.
 			d.foreign[port] = true
+			grant.Mapping = false
 			d.warn(ctx, port, fmt.Sprintf("port %d is open to the PUBLIC INTERNET through Funnel, and ts-autoserve did not open it, so the mapping is left as it is from now on, server or no server. To close it: tailscale funnel --https=%d off", port, port))
+		}
+		if grant.Empty() {
 			continue
 		}
-		// Ours. Keep it only if it still has a server and the config still
-		// wants that port published: an exclusion added since the last run
-		// takes effect now rather than whenever the server happens to stop.
+		e := &entry{grant: grant, leaving: true}
+		d.owned[port] = e
+		// Keep it only if it still has a server and the config still wants that
+		// port published: an exclusion added since the last run takes effect now
+		// rather than whenever the server happens to stop.
 		//
 		// A port about to go public is not kept either: it comes back through
 		// the same wait for an answer as a new one.
+		l, up := listening[port]
 		goingPublic := d.Cfg.Funnel[port] && !public[port]
-		if l, ok := listening[port]; ok && published[port] && d.wanted(l) && !goingPublic {
-			d.owned[port] = &entry{proc: l.Proc, source: l.Source}
+		if grant.Mapping && published[port] && up && d.wanted(l) && !goingPublic {
+			e.leaving, e.proc, e.source = false, l.Proc, l.Source
+			kept = append(kept, port)
 			slog.Info("re-adopted", "port", port, "proc", l.Proc)
-			continue
-		}
-		stale = append(stale, port)
-		if opened[port] && public[port] {
-			// Withdraw leaves a mapping the user has changed, Funnel included.
-			// The Funnel is still ours to close.
-			d.closing[port] = true
-		}
-	}
-	for port := range rec.Services {
-		if mine[port] && !found[port] {
-			stale = append(stale, port) // its own mapping is gone, its service may not be
-		}
-	}
-	// Written down first, as for a new port: rewriting can put up a service. The
-	// ports about to go stay in the file until they are gone.
-	d.dirty = true
-	err = d.save(stale...)
-	if err == nil {
-		err = d.refresh(ctx)
-	}
-	if err != nil {
-		// Each may still carry the Funnel flag of the last run's config.
-		slog.Error("cannot rewrite re-adopted mappings; withdrawing them until that works", "err", err)
-		for _, e := range d.owned {
-			e.unconfirmed = true
-		}
-	}
-	d.closeUnclaimed(ctx, unclaimed)
-	sort.Ints(stale)
-	if len(stale) > 0 {
-		if d.DryRun {
-			slog.Info("would withdraw stale mappings", "ports", stale)
-			return nil
-		}
-		if err := d.Pub.Withdraw(ctx, stale); err != nil {
-			slog.Error("withdraw failed; trying again on the next poll", "ports", stale, "err", err)
-			for _, port := range stale {
-				d.owned[port] = &entry{unconfirmed: true}
-			}
-		} else {
-			slog.Info("withdrew stale mappings", "ports", stale)
 		}
 	}
 	d.dirty = true
+	d.releaseLeaving(ctx)
+	d.refresh(ctx, kept)
+	d.releaseLeaving(ctx)
 	d.flush()
 	return nil
-}
-
-// closeUnclaimed turns Funnel off for public ports nobody can be shown to own.
-func (d *Daemon) closeUnclaimed(ctx context.Context, ports []int) {
-	if len(ports) == 0 {
-		return
-	}
-	sort.Ints(ports)
-	if d.DryRun {
-		slog.Warn("would turn Funnel off for public ports an unreadable state file cannot vouch for", "ports", ports)
-		return
-	}
-	for _, port := range ports {
-		d.closing[port] = true
-		d.warn(ctx, port, fmt.Sprintf("port %d was open to the PUBLIC INTERNET through Funnel, and with an unreadable state file nothing shows who opened it. ts-autoserve is turning Funnel off for it and leaving the tailnet mapping. If you meant it to be public, open it again with tailscale funnel, or list it in funnel_ports; a mapping you open from now on is left alone.", port))
-	}
-	d.closeFunnels(ctx)
-}
-
-// closeFunnels makes one attempt at the ports still waiting for Funnel to go
-// off. They stay in the state file until it works, so a run that dies first
-// leaves the next one treating them as its own.
-func (d *Daemon) closeFunnels(ctx context.Context) {
-	if len(d.closing) == 0 || d.DryRun {
-		return
-	}
-	ports := slices.Sorted(maps.Keys(d.closing))
-	if err := d.Pub.CloseFunnel(ctx, ports); err != nil {
-		slog.Error("cannot turn Funnel off; these ports are still public; trying again on the next poll", "ports", ports, "err", err)
-		d.dirty = true
-		return
-	}
-	d.closing = map[int]bool{}
-	d.dirty = true
-	slog.Info("turned Funnel off", "ports", ports)
 }
 
 // warn says something about a public port where the owner can see it: the log
@@ -394,121 +326,189 @@ func (d *Daemon) warn(ctx context.Context, port int, text string) {
 	}
 }
 
-// refresh writes the re-adopted mappings again, so whether each one is open
-// to the internet follows today's funnel_ports. A port taken out of the list
-// since the last run must not stay public until its server happens to stop.
-func (d *Daemon) refresh(ctx context.Context) error {
-	if len(d.owned) == 0 || d.DryRun {
+// Abandon takes down what the last run left up, for a start that is refused:
+// nobody would be watching those ports. As in reclaim, a state file that cannot
+// be read closes every Funnel and nothing else.
+func Abandon(ctx context.Context, pub Publisher, store Store) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	rec, err := store.Load()
+	if errors.Is(err, state.ErrNoRecord) {
 		return nil
 	}
-	ports := make([]int, 0, len(d.owned))
-	for port := range d.owned {
-		ports = append(ports, port)
+	unreadable := err != nil
+	if unreadable {
+		public, err := pub.Funnelled(ctx)
+		if err != nil {
+			return err
+		}
+		rec = state.Record{}
+		for port := range public {
+			rec[port] = state.Grant{Funnel: true}
+		}
 	}
-	sort.Ints(ports)
-	if _, err := d.publish(ctx, ports); err != nil {
+	if len(rec) == 0 {
+		return nil
+	}
+	if err := pub.Release(ctx, rec); err != nil {
 		return err
 	}
+	slog.Warn("not starting, so withdrew what the last run left up", "ports", slices.Sorted(maps.Keys(rec)), "only_funnel", unreadable)
+	if unreadable {
+		return nil // still no telling whose the mappings are
+	}
+	return store.Save(state.Record{})
+}
+
+// refresh brings the re-adopted mappings in line with today's config. What it no
+// longer asks for, a Funnel or a service, must not stay until the server happens
+// to stop. A port that cannot be brought in line is withdrawn.
+func (d *Daemon) refresh(ctx context.Context, ports []int) {
+	if len(ports) == 0 || d.DryRun {
+		return
+	}
+	fail := func(err error) {
+		slog.Error("cannot rewrite re-adopted mappings; withdrawing them", "ports", ports, "err", err)
+		for _, port := range ports {
+			if e := d.owned[port]; e != nil {
+				e.leaving = true
+			}
+		}
+	}
+	plan, err := d.Pub.Plan(ctx, ports)
+	if err != nil {
+		fail(err)
+		return
+	}
+	excess := state.Record{}
 	for _, port := range ports {
-		delete(d.opened, port)
+		held := d.owned[port].grant
+		over := state.Grant{Funnel: held.Funnel && !plan[port].Funnel}
+		for _, s := range held.Services {
+			if service(plan[port], s.Name) == nil {
+				over.Services = append(over.Services, s)
+			}
+		}
+		if !over.Empty() {
+			excess[port] = over
+		}
+	}
+	if len(excess) > 0 {
+		if err := d.release(ctx, excess); err != nil {
+			fail(err)
+			return
+		}
+		// A service name that moves between two of these ports is free now.
+		if plan, err = d.Pub.Plan(ctx, ports); err != nil {
+			fail(err)
+			return
+		}
+	}
+	for _, port := range ports {
+		e, want := d.owned[port], plan[port]
+		for _, s := range e.grant.Services {
+			if again := service(want, s.Name); again != nil && s.Advertised {
+				again.Advertised = true // it is on because this daemon turned it on
+			}
+		}
+		e.grant = want
+	}
+	if err := d.save(); err != nil {
+		fail(fmt.Errorf("write state: %w", err))
+		return
+	}
+	if _, err := d.publish(ctx, ports); err != nil {
+		fail(err)
+	}
+}
+
+// service finds a service by name in a grant.
+func service(g state.Grant, name string) *state.Service {
+	for i := range g.Services {
+		if g.Services[i].Name == name {
+			return &g.Services[i]
+		}
 	}
 	return nil
 }
 
 // publish writes these mappings, leaving out any that turn out to be the
-// user's, and reports the ones that went up.
+// user's, and reports the ones that went up. They are in the state file already.
 func (d *Daemon) publish(ctx context.Context, ports []int) ([]int, error) {
 	for len(ports) > 0 {
-		err := d.Pub.Publish(ctx, ports)
+		plan := state.Record{}
+		for _, port := range ports {
+			plan[port] = d.owned[port].grant
+		}
+		err := d.Pub.Publish(ctx, plan)
 		var taken *tsserve.TakenError
 		if !errors.As(err, &taken) || !slices.Contains(ports, taken.Port) {
 			return ports, err
 		}
 		slog.Info("leaving a mapping it did not create", "port", taken.Port)
 		d.foreign[taken.Port] = true
-		if d.opened[taken.Port] {
-			d.closing[taken.Port] = true // the mapping is theirs, the Funnel was ours
+		if e := d.owned[taken.Port]; e != nil {
+			// The mapping is theirs. A Funnel or a service from before is not.
+			e.grant.Mapping, e.leaving = false, true
+			d.dirty = true
 		}
-		if d.owned[taken.Port] != nil {
-			// Leaves the mapping, which is no longer ours, and takes back a
-			// service that still is.
-			if err := d.Pub.Withdraw(ctx, []int{taken.Port}); err != nil {
-				slog.Error("cannot let go of a mapping the user changed; trying again on the next poll", "port", taken.Port, "err", err)
-				d.owned[taken.Port].unconfirmed = true
-			} else {
-				delete(d.owned, taken.Port)
-			}
-		}
-		d.dirty = true
 		ports = slices.DeleteFunc(slices.Clone(ports), func(p int) bool { return p == taken.Port })
 	}
 	return nil, nil
 }
 
+// release takes these grants down, unless this is a dry run.
+func (d *Daemon) release(ctx context.Context, rec state.Record) error {
+	if len(rec) == 0 || d.DryRun {
+		return nil
+	}
+	return d.Pub.Release(ctx, rec)
+}
+
+// releaseLeaving makes one attempt at everything that has to go. It stays in the
+// state file until it has gone, for this run or the next one to try again.
+func (d *Daemon) releaseLeaving(ctx context.Context) {
+	rec := state.Record{}
+	for port, e := range d.owned {
+		if e.leaving {
+			rec[port] = e.grant
+		}
+	}
+	if len(rec) == 0 {
+		return
+	}
+	ports := slices.Sorted(maps.Keys(rec))
+	if d.DryRun {
+		slog.Info("would withdraw", "ports", ports)
+	} else if err := d.release(ctx, rec); err != nil {
+		slog.Error("cannot withdraw; these ports may still be up; trying again on the next poll", "ports", ports, "err", err)
+		return
+	} else {
+		slog.Info("withdrew what was left up", "ports", ports)
+	}
+	for _, port := range ports {
+		delete(d.owned, port)
+	}
+	d.dirty = true
+}
+
 func (d *Daemon) remembered() (state.Record, error) {
 	if d.Store == nil {
-		return state.Record{}, nil
+		return nil, nil
 	}
 	return d.Store.Load()
 }
 
-// restoreServices hands the services an earlier run left to the publisher. If
-// one that has to go does not, it is tried again on every poll.
-func (d *Daemon) restoreServices(ctx context.Context, services map[int]state.Service) {
-	keeper, ok := d.Pub.(ServiceKeeper)
-	if !ok || len(services) == 0 || d.DryRun {
-		return
-	}
-	if err := keeper.Restore(ctx, services); err != nil {
-		slog.Error("cannot take down the services of an earlier run; trying again on the next poll", "err", err)
-		d.left = services
-		return
-	}
-	d.left = nil
-	d.dirty = true
-}
-
-func set(ports []int) map[int]bool {
-	out := make(map[int]bool, len(ports))
-	for _, port := range ports {
-		out[port] = true
-	}
-	return out
-}
-
-// save records what the daemon currently has published, plus any ports it is
-// about to write, so a run that is killed rather than stopped still leaves the
-// next one able to clean up after it.
-func (d *Daemon) save(upcoming ...int) error {
+// save writes down everything the daemon has up.
+func (d *Daemon) save() error {
 	if d.Store == nil || d.DryRun {
 		return nil
 	}
-	ports := slices.Clone(upcoming)
-	for port := range d.owned {
-		ports = append(ports, port)
-	}
-	sort.Ints(ports)
-	rec := state.Record{Ports: slices.Compact(ports), Closing: slices.Sorted(maps.Keys(d.closing))}
-	keeper, _ := d.Pub.(ServiceKeeper)
-	for _, port := range rec.Ports {
-		if d.Cfg.Funnel[port] || d.opened[port] {
-			rec.Funnel = append(rec.Funnel, port)
+	rec := state.Record{}
+	for port, e := range d.owned {
+		if !e.grant.Empty() {
+			rec[port] = e.grant
 		}
-		if keeper == nil {
-			continue
-		}
-		if svc, ok := keeper.Service(port); ok {
-			if rec.Services == nil {
-				rec.Services = map[int]state.Service{}
-			}
-			rec.Services[port] = svc
-		}
-	}
-	for port, svc := range d.left {
-		if rec.Services == nil {
-			rec.Services = map[int]state.Service{}
-		}
-		rec.Services[port] = svc
 	}
 	return d.Store.Save(rec)
 }
@@ -526,35 +526,9 @@ func (d *Daemon) flush() {
 	d.dirty = false
 }
 
-// rollBack withdraws the mappings a failed write may have left up. One that goes
-// is forgotten, so a port still wanted is published afresh on this same poll.
-func (d *Daemon) rollBack(ctx context.Context) {
-	var ports []int
-	for port, e := range d.owned {
-		if e.unconfirmed {
-			ports = append(ports, port)
-		}
-	}
-	if len(ports) == 0 {
-		return
-	}
-	sort.Ints(ports)
-	if err := d.Pub.Withdraw(ctx, ports); err != nil {
-		slog.Error("cannot withdraw mappings a failed write may have left up", "ports", ports, "err", err)
-		return
-	}
-	for _, port := range ports {
-		delete(d.owned, port)
-	}
-	d.dirty = true
-	slog.Info("withdrew mappings a failed write may have left up", "ports", ports)
-}
-
 // Poll runs one reconciliation pass.
 func (d *Daemon) Poll(ctx context.Context) error {
-	d.rollBack(ctx)
-	d.closeFunnels(ctx)
-	d.restoreServices(ctx, d.left)
+	d.releaseLeaving(ctx)
 	live, err := d.candidates(ctx)
 	if err != nil {
 		d.expirePublic(ctx)
@@ -632,35 +606,43 @@ func (d *Daemon) publishNew(ctx context.Context, live map[int]discover.Listener)
 
 	// Written down first: a mapping the state file does not name looks like the
 	// user's to every later run, so it could never be cleaned up.
-	if err := d.save(fresh...); err != nil {
-		slog.Error("cannot write state; publishing nothing until it can be written", "ports", fresh, "err", err)
-		return nil
-	}
-	fresh, err = d.publish(ctx, fresh)
-	if errors.Is(err, tsserve.ErrNotWritten) {
-		slog.Error("publish failed; trying again on the next poll", "ports", fresh, "err", err)
-		d.dirty = true
-		return nil
-	}
+	plan, err := d.Pub.Plan(ctx, fresh)
 	if err != nil {
-		// Publish can fail after writing the serve config, so the batch may be
-		// up, Funnel included. It is taken down now and retried on the next
-		// poll; if that fails too, the ports stay ours until it works.
-		slog.Error("publish failed", "ports", fresh, "err", err)
-		if err := d.Pub.Withdraw(ctx, fresh); err != nil {
-			slog.Error("cannot withdraw after a failed publish", "ports", fresh, "err", err)
-			for _, port := range fresh {
-				l := live[port]
-				d.owned[port] = &entry{proc: l.Proc, source: l.Source, unconfirmed: true}
-			}
-		}
-		d.dirty = true
+		slog.Error("publish failed; trying again on the next poll", "ports", fresh, "err", err)
 		return nil
 	}
-	d.dirty = d.dirty || len(fresh) > 0
 	for _, port := range fresh {
 		l := live[port]
-		d.owned[port] = &entry{proc: l.Proc, source: l.Source}
+		d.owned[port] = &entry{proc: l.Proc, source: l.Source, grant: plan[port]}
+	}
+	d.dirty = true
+	if err := d.save(); err != nil {
+		slog.Error("cannot write state; publishing nothing until it can be written", "ports", fresh, "err", err)
+		for _, port := range fresh {
+			delete(d.owned, port)
+		}
+		return nil
+	}
+	up, err := d.publish(ctx, fresh)
+	for _, port := range fresh {
+		if !slices.Contains(up, port) || errors.Is(err, tsserve.ErrNotWritten) {
+			delete(d.owned, port) // nothing of it went up
+		}
+	}
+	if fresh = up; err != nil {
+		slog.Error("publish failed; trying again on the next poll", "ports", fresh, "err", err)
+		// Any other failure can come after the serve config was written, so the
+		// batch may be up, Funnel included.
+		for _, port := range fresh {
+			if e := d.owned[port]; e != nil {
+				e.leaving = true
+			}
+		}
+		d.releaseLeaving(ctx)
+		return nil
+	}
+	for _, port := range fresh {
+		l := live[port]
 		url, _ := d.Pub.URL(ctx, port)
 		slog.Info("published", "port", port, "proc", l.Proc, "url", url)
 		// The first pass adopts whatever was already running; announcing each
@@ -766,6 +748,9 @@ func (d *Daemon) waitedOut(since time.Time) bool {
 }
 
 func (d *Daemon) serviceURL(ctx context.Context, port int) string {
+	if e := d.owned[port]; e == nil || len(e.grant.Services) == 0 {
+		return ""
+	}
 	if n, ok := d.Pub.(ServiceNamer); ok {
 		if u, ok := n.ServiceURL(ctx, port); ok {
 			return u
@@ -777,36 +762,33 @@ func (d *Daemon) serviceURL(ctx context.Context, port int) string {
 // withdrawGone drops the ports we own that have been absent for the grace
 // period.
 func (d *Daemon) withdrawGone(ctx context.Context, live map[int]discover.Listener) {
-	var expired []int
+	expired := state.Record{}
 	for port, e := range d.owned {
-		if _, ok := live[port]; ok || e.unconfirmed { // rollBack retries those
+		if _, ok := live[port]; ok || e.leaving {
 			continue
 		}
 		e.missing++
 		if e.missing < d.Cfg.Grace {
 			continue
 		}
-		expired = append(expired, port)
+		expired[port] = e.grant
 	}
 	if len(expired) == 0 {
 		return
 	}
-	sort.Ints(expired)
-	if d.DryRun {
-		slog.Info("would withdraw", "ports", expired)
-		for _, port := range expired {
-			delete(d.owned, port)
-		}
-		return
-	}
-	if err := d.Pub.Withdraw(ctx, expired); err != nil {
-		slog.Error("withdraw failed", "ports", expired, "err", err)
+	ports := slices.Sorted(maps.Keys(expired))
+	if err := d.release(ctx, expired); err != nil {
+		slog.Error("withdraw failed", "ports", ports, "err", err)
 		return
 	}
 	d.dirty = true
-	for _, port := range expired {
+	for _, port := range ports {
 		e := d.owned[port]
 		delete(d.owned, port)
+		if d.DryRun {
+			slog.Info("would withdraw", "port", port)
+			continue
+		}
 		slog.Info("withdrew", "port", port)
 		d.notify(ctx, notify.Event{
 			Kind: "down", Port: port, Proc: e.proc, Source: e.source,
@@ -833,16 +815,15 @@ func (d *Daemon) shutdown() {
 	if len(d.owned) == 0 || d.DryRun {
 		return // what a dry run re-adopted belongs to the real daemon
 	}
-	ports := make([]int, 0, len(d.owned))
-	for port := range d.owned {
-		ports = append(ports, port)
+	rec := state.Record{}
+	for port, e := range d.owned {
+		rec[port] = e.grant
 	}
-	sort.Ints(ports)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if err := d.Pub.Withdraw(ctx, ports); err != nil {
+	if err := d.release(ctx, rec); err != nil {
 		// Leave the state file alone: the next run inherits the cleanup.
-		slog.Warn("withdraw on shutdown failed", "ports", ports, "err", err)
+		slog.Warn("withdraw on shutdown failed", "ports", slices.Sorted(maps.Keys(rec)), "err", err)
 		return
 	}
 	d.owned = map[int]*entry{}

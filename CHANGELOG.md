@@ -72,6 +72,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A mapping that was edited by hand since the daemon published it is the
   user's: it is no longer rewritten or withdrawn. The same goes for one whose
   Funnel was turned on by hand between two runs.
+- The state file names each part of what is published (the mapping, its Funnel,
+  its service, the advertisement), is written before that part goes up and
+  trimmed only after it is gone. A daemon killed at any point leaves the next
+  run enough to clean up. The file 0.2.1 wrote is still read.
+- When the daemon refuses to start (an invalid config, a port Funnel does not
+  allow, `services` on an untagged machine), it first withdraws what the last
+  run left up.
+- Only one daemon runs per state file. A second one, `-once` included, exits
+  with an error; `-dry-run` still works next to a running service.
 
 ### Fixed
 

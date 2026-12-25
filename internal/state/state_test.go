@@ -15,17 +15,17 @@ func TestRoundTrip(t *testing.T) {
 	if !errors.Is(err, ErrNoRecord) {
 		t.Fatalf("Load on a first run: %v, want ErrNoRecord", err)
 	}
-	if len(got.Ports) != 0 {
+	if len(got) != 0 {
 		t.Fatalf("Load = %v, want empty on a first run", got)
 	}
 
 	want := Record{
-		Ports:    []int{3000, 5173, 8443},
-		Funnel:   []int{8443},
-		Closing:  []int{443},
-		Services: map[int]Service{5173: {Name: "svc:web", Advertised: true}},
+		443:  {Funnel: true}, // the mapping is the user's by now
+		3000: {Mapping: true},
+		5173: {Mapping: true, Services: []Service{{Name: "svc:web", Advertised: true}, {Name: "svc:old"}}},
+		8443: {Mapping: true, Funnel: true},
 	}
-	if err := s.Save(Record{Ports: []int{5173, 8443, 3000}, Funnel: want.Funnel, Closing: want.Closing, Services: want.Services}); err != nil {
+	if err := s.Save(want); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
 	got, err = s.Load()
@@ -40,7 +40,7 @@ func TestRoundTrip(t *testing.T) {
 	if err := s.Save(Record{}); err != nil {
 		t.Fatalf("Save empty: %v", err)
 	}
-	if got, err = s.Load(); err != nil || len(got.Ports) != 0 {
+	if got, err = s.Load(); err != nil || len(got) != 0 {
 		t.Fatalf("Load = %v, %v, want empty", got, err)
 	}
 }
@@ -51,7 +51,7 @@ func TestLoadReadsAFileFromBeforeRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := New(path).Load()
-	if err != nil || !reflect.DeepEqual(got, Record{Ports: []int{3000}}) {
+	if err != nil || !reflect.DeepEqual(got, Record{3000: {Mapping: true}}) {
 		t.Fatalf("Load = %+v, %v, want port 3000 and nothing else", got, err)
 	}
 }
@@ -59,7 +59,7 @@ func TestLoadReadsAFileFromBeforeRecords(t *testing.T) {
 func TestSaveLeavesNoTempFilesBehind(t *testing.T) {
 	dir := t.TempDir()
 	s := New(filepath.Join(dir, "state.json"))
-	if err := s.Save(Record{Ports: []int{3000}}); err != nil {
+	if err := s.Save(Record{3000: {Mapping: true}}); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
 	entries, err := os.ReadDir(dir)
@@ -80,5 +80,20 @@ func TestLoadRejectsAGarbledFile(t *testing.T) {
 	// daemon treats "nothing is mine" as "withdraw nothing".
 	if _, err := New(path).Load(); err == nil {
 		t.Error("Load accepted a garbled file")
+	}
+}
+
+func TestOnlyOneHolderOfTheLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sub", "state.json")
+	first, second := New(path), New(path)
+	if err := first.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.Lock(); !errors.Is(err, ErrLocked) {
+		t.Fatalf("second Lock = %v, want ErrLocked", err)
+	}
+	first.lock.Close() // what exiting does
+	if err := second.Lock(); err != nil {
+		t.Fatalf("Lock after the first holder left: %v", err)
 	}
 }

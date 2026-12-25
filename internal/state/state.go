@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"syscall"
 )
 
 // ErrNoRecord is what Load returns when there is no state file: a first run, or
@@ -23,7 +24,10 @@ import (
 var ErrNoRecord = errors.New("no state file")
 
 // Store is the file the daemon keeps its published ports in.
-type Store struct{ Path string }
+type Store struct {
+	Path string
+	lock *os.File // held open: closing it, or exiting, releases the lock
+}
 
 // New returns a store backed by path.
 func New(path string) *Store { return &Store{Path: path} }
@@ -41,21 +45,27 @@ func DefaultPath() string {
 	return "ts-autoserve-state.json"
 }
 
-// Record is what one run leaves for the next. Releases before 0.3.0 wrote only
-// Ports, and never opened Funnel or a service.
-type Record struct {
-	// Ports are the mappings the daemon published, or was about to.
-	Ports []int `json:"ports"`
-	// Funnel are the ports among them it opened to the internet. Funnel on any
-	// other port was turned on by the user.
-	Funnel []int `json:"funnel,omitempty"`
-	// Closing are the user's mappings whose Funnel still has to go off. Unlike
-	// Ports, the mapping itself is not the daemon's to remove.
-	Closing []int `json:"closing,omitempty"`
-	// Services are the Tailscale Services published with a port, by port. The
-	// config can name another one, or none, by the time they are cleaned up.
-	Services map[int]Service `json:"services,omitempty"`
+// Record is what one run leaves for the next: every part of the serve config it
+// put up, or was about to. It is written before the change and trimmed after
+// the removal, so a run that dies at any point leaves a record that names too
+// much rather than too little.
+type Record map[int]Grant
+
+// Grant is what the daemon put up for one port. Each part is its own to take
+// down, whatever became of the others: the user can edit the mapping and the
+// Funnel on it is still the daemon's.
+type Grant struct {
+	// Mapping is the port's own HTTPS mapping.
+	Mapping bool
+	// Funnel is set when the daemon opened the port to the internet.
+	Funnel bool
+	// Services are the Tailscale Services that lead to the port. There is more
+	// than one while a renamed service has not gone yet.
+	Services []Service
 }
+
+// Empty reports that nothing is left to take down.
+func (g Grant) Empty() bool { return !g.Mapping && !g.Funnel && len(g.Services) == 0 }
 
 // Service is a Tailscale Service published with a port.
 type Service struct {
@@ -63,6 +73,13 @@ type Service struct {
 	// Advertised is set when the daemon turned advertising on. Without it, the
 	// user had, and it stays on when the port goes.
 	Advertised bool `json:"advertised,omitempty"`
+}
+
+// file is the JSON form. Releases before 0.3.0 read and write only Ports.
+type file struct {
+	Ports    []int             `json:"ports"`
+	Funnel   []int             `json:"funnel,omitempty"`
+	Services map[int][]Service `json:"services,omitempty"`
 }
 
 // Load reports what the last run wrote down. Without a file it returns an empty
@@ -73,11 +90,27 @@ func (s *Store) Load() (Record, error) {
 		return Record{}, ErrNoRecord
 	}
 	if err != nil {
-		return Record{}, fmt.Errorf("read %s: %w", s.Path, err)
+		return nil, fmt.Errorf("read %s: %w", s.Path, err)
 	}
-	var rec Record
-	if err := json.Unmarshal(data, &rec); err != nil {
-		return Record{}, fmt.Errorf("%s: %w", s.Path, err)
+	var f file
+	if err := json.Unmarshal(data, &f); err != nil {
+		return nil, fmt.Errorf("%s: %w", s.Path, err)
+	}
+	rec := Record{}
+	for _, port := range f.Ports {
+		g := rec[port]
+		g.Mapping = true
+		rec[port] = g
+	}
+	for _, port := range f.Funnel {
+		g := rec[port]
+		g.Funnel = true
+		rec[port] = g
+	}
+	for port, services := range f.Services {
+		g := rec[port]
+		g.Services = services
+		rec[port] = g
 	}
 	return rec, nil
 }
@@ -88,10 +121,21 @@ func (s *Store) Load() (Record, error) {
 // usually killed rather than stopped: a half-written state file would leave the
 // next run unable to tell its own mappings from the user's.
 func (s *Store) Save(rec Record) error {
-	for _, ports := range [][]int{rec.Ports, rec.Funnel, rec.Closing} {
-		sort.Ints(ports)
+	f := file{Ports: []int{}, Services: map[int][]Service{}}
+	for port, g := range rec {
+		if g.Mapping {
+			f.Ports = append(f.Ports, port)
+		}
+		if g.Funnel {
+			f.Funnel = append(f.Funnel, port)
+		}
+		if len(g.Services) > 0 {
+			f.Services[port] = g.Services
+		}
 	}
-	data, err := json.Marshal(rec)
+	sort.Ints(f.Ports)
+	sort.Ints(f.Funnel)
+	data, err := json.Marshal(f)
 	if err != nil {
 		return err
 	}
@@ -108,6 +152,11 @@ func (s *Store) Save(rec Record) error {
 		tmp.Close()
 		return err
 	}
+	// Without this, a power cut can leave the renamed file empty.
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
@@ -115,4 +164,28 @@ func (s *Store) Save(rec Record) error {
 		return err
 	}
 	return os.Rename(tmp.Name(), s.Path)
+}
+
+// ErrLocked means another process is using the state file.
+var ErrLocked = errors.New("another ts-autoserve is running with the same state file")
+
+// Lock keeps other processes from using the state file until this one exits,
+// however it exits. Two of them would each drop what the other wrote down.
+func (s *Store) Lock() error {
+	if err := os.MkdirAll(filepath.Dir(s.Path), 0o700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(s.Path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return ErrLocked
+		}
+		return fmt.Errorf("lock %s: %w", f.Name(), err)
+	}
+	s.lock = f
+	return nil
 }
