@@ -64,6 +64,13 @@ func NewDocker(socket string) *Docker {
 
 func (*Docker) Name() string { return DockerSource }
 
+// Refresh makes the next call to Listeners ask Docker again.
+func (d *Docker) Refresh() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.haveCache = false
+}
+
 // cacheMaxAge is how long a quiet events stream is taken to mean nothing changed.
 // A wedged dockerd keeps the stream open and silent; asking again turns that into
 // a failed source, whose ports go after the grace period.

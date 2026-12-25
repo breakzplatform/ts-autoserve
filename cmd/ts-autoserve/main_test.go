@@ -283,15 +283,20 @@ func TestStartupClosesWhatIsNoLongerWanted(t *testing.T) {
 		wantOpen  bool
 	}{
 		{"recorded, off the list, still running", func(t *testing.T) {
-			if err := state.New(statePath()).Save([]int{8443}); err != nil {
+			if err := state.New(statePath()).Save(state.Record{Ports: []int{8443}, Funnel: []int{8443}}); err != nil {
 				t.Fatal(err)
 			}
 		}, listening{8443}, true, false},
 		{"recorded, server stopped", func(t *testing.T) {
-			if err := state.New(statePath()).Save([]int{8443}); err != nil {
+			if err := state.New(statePath()).Save(state.Record{Ports: []int{8443}, Funnel: []int{8443}}); err != nil {
 				t.Fatal(err)
 			}
 		}, nil, false, false},
+		{"published by the last run, opened by hand since", func(t *testing.T) {
+			if err := state.New(statePath()).Save(state.Record{Ports: []int{8443}}); err != nil {
+				t.Fatal(err)
+			}
+		}, nil, true, true},
 		{"no state file yet: the user's", func(*testing.T) {}, listening{8443}, true, true},
 		{"state file corrupt", func(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(statePath()), 0o700); err != nil {
@@ -302,7 +307,7 @@ func TestStartupClosesWhatIsNoLongerWanted(t *testing.T) {
 			}
 		}, nil, true, false},
 		{"recorded file names something else: the user's", func(t *testing.T) {
-			if err := state.New(statePath()).Save([]int{3000}); err != nil {
+			if err := state.New(statePath()).Save(state.Record{Ports: []int{3000}}); err != nil {
 				t.Fatal(err)
 			}
 		}, nil, true, true},
@@ -337,10 +342,10 @@ func TestOnceKeepsTheLastRunsPorts(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := state.New(state.DefaultPath())
-	if err := store.Save([]int{3000}); err != nil {
+	if err := store.Save(state.Record{Ports: []int{3000}}); err != nil {
 		t.Fatal(err)
 	}
-	f.serve = []byte(`{"TCP":{"3000":{"HTTPS":true}}}`)
+	f.serve = []byte(`{"TCP":{"3000":{"HTTPS":true}},"Web":{"laptop.example-tailnet.ts.net:3000":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3000"}}}}}`)
 	d.Sources = []discover.Source{listening{3000, 5173}}
 	if err := execute(context.Background(), d, true); err != nil {
 		t.Fatal(err)
@@ -349,7 +354,7 @@ func TestOnceKeepsTheLastRunsPorts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := map[int]bool{3000: true, 5173: true}; !reflect.DeepEqual(got, want) {
+	if want := []int{3000, 5173}; !reflect.DeepEqual(got.Ports, want) {
 		t.Fatalf("state = %v, want %v", got, want)
 	}
 }

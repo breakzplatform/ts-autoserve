@@ -209,9 +209,13 @@ func statusCommand(cfgPath string, asJSON bool) error {
 	if err != nil {
 		return err
 	}
-	managed, err := state.New(state.DefaultPath()).Load()
+	rec, err := state.New(state.DefaultPath()).Load()
 	if err != nil && !errors.Is(err, state.ErrNoRecord) {
 		return err
+	}
+	managed := make(map[int]bool, len(rec.Ports))
+	for _, port := range rec.Ports {
+		managed[port] = true
 	}
 	st, err := service.Status()
 	if err != nil {

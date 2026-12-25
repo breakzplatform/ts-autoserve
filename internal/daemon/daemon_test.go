@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/breakzplatform/ts-autoserve/internal/notify"
 	"github.com/breakzplatform/ts-autoserve/internal/portset"
 	"github.com/breakzplatform/ts-autoserve/internal/state"
+	"github.com/breakzplatform/ts-autoserve/internal/tsserve"
 )
 
 type fakePub struct {
@@ -114,30 +116,31 @@ func (f *fakePub) URL(_ context.Context, port int) (string, error) {
 // fakeStore stands in for the state file: what the last run published.
 type fakeStore struct {
 	ports []int
-	saved []int
+	last  state.Record // what the last run left besides ports
+	rec   state.Record // the last record written
+	saved []int        // its ports, and those still to be closed
 	saves int
 	err   error
 	// saveErr fails every write, leaving the file as it was.
 	saveErr error
 }
 
-func (f *fakeStore) Load() (map[int]bool, error) {
+func (f *fakeStore) Load() (state.Record, error) {
 	if f.err != nil {
-		return nil, f.err
+		return state.Record{}, f.err
 	}
-	out := map[int]bool{}
-	for _, p := range f.ports {
-		out[p] = true
-	}
-	return out, nil
+	rec := f.last
+	rec.Ports = append([]int(nil), f.ports...)
+	return rec, nil
 }
 
-func (f *fakeStore) Save(ports []int) error {
+func (f *fakeStore) Save(rec state.Record) error {
 	if f.saveErr != nil {
 		return f.saveErr
 	}
-	f.saved = append([]int(nil), ports...)
-	f.ports = f.saved // the next run reads what this one wrote
+	f.rec, f.last = rec, rec
+	f.saved = append(append([]int(nil), rec.Ports...), rec.Closing...)
+	f.ports = append([]int(nil), rec.Ports...) // the next run reads what this one wrote
 	f.saves++
 	return nil
 }
@@ -494,7 +497,7 @@ func TestFailedStaleWithdrawIsNotForgotten(t *testing.T) {
 	pub := newFakePub()
 	pub.published[8443], pub.public[8443] = true, true
 	pub.withdrawErr = fmt.Errorf("tailscaled busy")
-	store := &fakeStore{ports: []int{8443}}
+	store := &fakeStore{ports: []int{8443}, last: state.Record{Funnel: []int{8443}}}
 	d := New(testConfig(t), []discover.Source{src}, pub, nil)
 	d.Store = store
 	if err := d.reclaim(ctx); err != nil {
@@ -526,7 +529,7 @@ func TestFailedRefreshDoesNotLeaveTheOldFunnelFlag(t *testing.T) {
 	pub.failPort = 8443
 	pub.withdrawErr = fmt.Errorf("tailscaled busy")
 	d := New(cfg, []discover.Source{src}, pub, nil)
-	d.Store = &fakeStore{ports: []int{8443}}
+	d.Store = &fakeStore{ports: []int{8443}, last: state.Record{Funnel: []int{8443}}}
 	if err := d.reclaim(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -1780,7 +1783,7 @@ func TestReclaimRewritesReAdoptedMappings(t *testing.T) {
 	cfg.Range, _ = portset.Parse([]string{"8443"})
 	pub.public[8443] = true
 	d := New(cfg, []discover.Source{src}, pub, nil)
-	d.Store = &fakeStore{ports: []int{8443}}
+	d.Store = &fakeStore{ports: []int{8443}, last: state.Record{Funnel: []int{8443}}}
 	if err := d.reclaim(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -1822,5 +1825,198 @@ func TestUpEventCarriesTheServiceURL(t *testing.T) {
 	}
 	if got[5173] != "https://web.example.ts.net/" || got[3000] != "" {
 		t.Fatalf("service URLs by port = %v", got)
+	}
+}
+
+func TestUnnamedPortWaitsForDocker(t *testing.T) {
+	ctx := context.Background()
+	docker := &listSource{name: "docker"}
+	host := &listSource{name: "host", ls: []discover.Listener{{Port: 3000, Source: "host"}}}
+	pub := newFakePub()
+	d := New(testConfig(t), []discover.Source{docker, host}, pub, nil)
+	now := time.Now()
+	d.now = func() time.Time { return now }
+	poll := func() {
+		t.Helper()
+		if err := d.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// ss without root cannot name Docker's proxy, and Docker lists the
+	// container, which opted out, only a moment later.
+	poll()
+	now = now.Add(5 * time.Second)
+	docker.set([]discover.Listener{{Port: 3000, Proc: "quiet", Source: "docker", Skip: true}}, nil)
+	poll()
+	now = now.Add(time.Hour)
+	poll()
+	if len(pub.publishes) != 0 {
+		t.Fatalf("published %v, an opted-out container", pub.publishes)
+	}
+
+	// Nobody claims it: another user's server.
+	docker.set(nil, nil)
+	poll()
+	now = now.Add(unnamedSettle)
+	poll()
+	if !pub.published[3000] {
+		t.Fatal("a server Docker does not claim should go up once Docker had its say")
+	}
+}
+
+func TestUnnamedPortNeverReachesFunnel(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Funnel = map[int]bool{8443: true}
+	host := &listSource{name: "host", ls: []discover.Listener{{Port: 8443, Source: "host"}}}
+	pub := newFakePub()
+	pub.funnel = cfg.Funnel
+	d := New(cfg, []discover.Source{&listSource{name: "docker"}, host}, pub, nil)
+	now := time.Now()
+	d.now = func() time.Time { return now }
+	for range 5 {
+		if err := d.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(time.Hour)
+	}
+	if len(pub.publishes) != 0 {
+		t.Fatalf("published %v on a guess", pub.publishes)
+	}
+}
+
+func TestDryRunLeavesReAdoptedMappingsUp(t *testing.T) {
+	src := &fakeSource{ports: []int{3000}}
+	pub := newFakePub()
+	pub.published[3000] = true
+	d := New(testConfig(t), []discover.Source{src}, pub, nil)
+	d.Store = &fakeStore{ports: []int{3000}}
+	d.DryRun = true
+	ctx := context.Background()
+	if err := d.reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	d.shutdown()
+	src.ports = nil
+	for range 5 {
+		if err := d.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.shutdown()
+	if !pub.published[3000] || len(pub.withdraws) != 0 {
+		t.Fatalf("a dry run withdrew %v", pub.withdraws)
+	}
+}
+
+func TestRefusedWriteIsNotRolledBack(t *testing.T) {
+	ctx := context.Background()
+	pub := &refusingPub{fakePub: newFakePub(), err: fmt.Errorf("busy: %w", tsserve.ErrNotWritten)}
+	d := New(testConfig(t), []discover.Source{&fakeSource{ports: []int{3000, 5173}}}, pub, nil)
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(pub.withdraws) != 0 || len(d.owned) != 0 {
+		t.Fatalf("withdrew %v, owns %v after a write that never happened", pub.withdraws, d.owned)
+	}
+
+	// One port is the user's: it is left alone, and the other still goes up.
+	pub.err = &tsserve.TakenError{Port: 3000}
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(pub.withdraws) != 0 || !d.foreign[3000] || d.owned[3000] != nil || d.owned[5173] == nil {
+		t.Fatalf("withdrew %v, foreign %v, owned %v", pub.withdraws, d.foreign, d.owned)
+	}
+}
+
+// refusingPub fails Publish with err while port 3000 is in the batch.
+type refusingPub struct {
+	*fakePub
+	err error
+}
+
+func (p *refusingPub) Publish(ctx context.Context, ports []int) error {
+	if slices.Contains(ports, 3000) {
+		return p.err
+	}
+	return p.fakePub.Publish(ctx, ports)
+}
+
+func TestFunnelOpenedByHandOnOurMappingIsTheUsers(t *testing.T) {
+	for _, running := range []bool{true, false} {
+		src := &fakeSource{}
+		if running {
+			src.ports = []int{3000}
+		}
+		pub := newFakePub()
+		pub.published[3000], pub.public[3000] = true, true
+		rec := &recorder{}
+		d := New(testConfig(t), []discover.Source{src}, pub, []notify.Notifier{rec})
+		d.Store = &fakeStore{ports: []int{3000}} // as 0.2.1 leaves it
+		if err := d.reclaim(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if !pub.public[3000] || !pub.published[3000] || !d.foreign[3000] || len(rec.events) != 1 {
+			t.Fatalf("running %v: public %v, foreign %v, events %+v", running, pub.public, d.foreign, rec.events)
+		}
+	}
+}
+
+func TestPendingFunnelCloseDoesNotClaimTheMapping(t *testing.T) {
+	ctx := context.Background()
+	pub := newFakePub()
+	pub.published[8443], pub.public[8443] = true, true
+	pub.closeErr = fmt.Errorf("tailscaled busy")
+	store := &fakeStore{err: errCorrupt}
+	first := New(testConfig(t), []discover.Source{&fakeSource{}}, pub, nil)
+	first.Store = store
+	if err := first.reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.rec.Closing) != 1 || len(store.rec.Ports) != 0 {
+		t.Fatalf("state = %+v, want 8443 only as still to be closed", store.rec)
+	}
+
+	pub.closeErr, store.err = nil, nil
+	next := New(testConfig(t), []discover.Source{&fakeSource{}}, pub, nil)
+	next.Store = store
+	if err := next.reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := next.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pub.public[8443] || !pub.published[8443] {
+		t.Fatalf("public %v, published %v, want Funnel off and the user's mapping kept", pub.public, pub.published)
+	}
+}
+
+func TestPrivatePortWaitsForAnAnswerBeforeGoingPublic(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg.Funnel = map[int]bool{8443: true}
+	pub := newFakePub()
+	pub.funnel = cfg.Funnel
+	pub.published[8443] = true // tailnet-only, from before funnel_ports listed it
+	d := New(cfg, []discover.Source{&fakeSource{ports: []int{8443}}}, pub, nil)
+	d.Store = &fakeStore{ports: []int{8443}}
+	answers := false
+	d.Ready = func(context.Context, int) bool { return answers }
+	if err := d.reclaim(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pub.public[8443] {
+		t.Fatal("a silent server went public")
+	}
+	answers = true
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !pub.public[8443] {
+		t.Fatal("not public once it answers")
 	}
 }

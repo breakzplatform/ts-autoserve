@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/breakzplatform/ts-autoserve/internal/state"
 	"github.com/breakzplatform/ts-autoserve/internal/status"
 	"tailscale.com/ipn"
 	"tailscale.com/tailcfg"
@@ -321,7 +323,7 @@ func TestStaleWriteIsRefused(t *testing.T) {
 		return d.DialContext(ctx, "tcp", srv.Listener.Addr().String())
 	}
 	err := c.Publish(context.Background(), []int{3000})
-	if err == nil || !strings.Contains(err.Error(), "set serve config") {
+	if err == nil || !errors.Is(err, ErrNotWritten) {
 		t.Fatalf("err = %v, want the write refused", err)
 	}
 	if sc := f.config(t); sc.TCP[3000] != nil || sc.TCP[8080] == nil {
@@ -373,7 +375,7 @@ func TestPublishedAndServing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := map[int]bool{3000: true, 443: true}; !reflect.DeepEqual(got, want) {
+	if want := map[int]bool{3000: true, 443: true, 2222: true}; !reflect.DeepEqual(got, want) {
 		t.Errorf("Published = %v, want %v", got, want)
 	}
 
@@ -659,6 +661,13 @@ func TestWithdrawInALaterRunStillTellsServicesApart(t *testing.T) {
 	next.lc.OmitAuth = true
 	next.lc.Dial = c.lc.Dial
 	next.Services = c.Services
+	left, ok := c.Service(5173)
+	if !ok || !left.Advertised {
+		t.Fatalf("Service = %+v, %v, want svc:web advertised by the daemon", left, ok)
+	}
+	if err := next.Restore(ctx, map[int]state.Service{5173: left}); err != nil {
+		t.Fatal(err)
+	}
 	if err := next.Withdraw(ctx, []int{5173}); err != nil {
 		t.Fatal(err)
 	}
@@ -733,5 +742,101 @@ func TestServingReportsTheServiceURL(t *testing.T) {
 		if p.ServiceURL != want {
 			t.Errorf("port %d: service URL %q, want %q", p.Port, p.ServiceURL, want)
 		}
+	}
+}
+
+func TestMappingsTheUserChangedAreLeftAlone(t *testing.T) {
+	ctx := context.Background()
+	own := func(target string) map[ipn.HostPort]*ipn.WebServerConfig {
+		return map[ipn.HostPort]*ipn.WebServerConfig{hp("8443"): {Handlers: map[string]*ipn.HTTPHandler{"/": {Proxy: target}}}}
+	}
+	https := map[uint16]*ipn.TCPPortHandler{8443: {HTTPS: true}}
+	for name, sc := range map[string]*ipn.ServeConfig{
+		"another target": {TCP: https, Web: own("http://127.0.0.1:9999")},
+		"raw tcp":        {TCP: map[uint16]*ipn.TCPPortHandler{8443: {TCPForward: "127.0.0.1:22"}}},
+	} {
+		sc.AllowFunnel = map[ipn.HostPort]bool{hp("8443"): true}
+		c, f := newClient(t)
+		f.set(t, sc)
+		before := f.config(t)
+		var taken *TakenError
+		if err := c.Publish(ctx, []int{3000, 8443}); !errors.As(err, &taken) || taken.Port != 8443 || !errors.Is(err, ErrNotWritten) {
+			t.Errorf("%s: Publish = %v, want 8443 taken", name, err)
+		}
+		if err := c.Withdraw(ctx, []int{8443}); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.config(t); !reflect.DeepEqual(got.TCP, before.TCP) || !reflect.DeepEqual(got.Web, before.Web) || !got.AllowFunnel[hp("8443")] {
+			t.Errorf("%s: changed to %+v", name, got)
+		}
+	}
+}
+
+func TestWithdrawFindsAMappingUnderAnEarlierNodeName(t *testing.T) {
+	c, f := newClient(t)
+	old := ipn.HostPort("before.example-tailnet.ts.net:8443")
+	f.set(t, &ipn.ServeConfig{
+		TCP:         map[uint16]*ipn.TCPPortHandler{8443: {HTTPS: true}},
+		Web:         map[ipn.HostPort]*ipn.WebServerConfig{old: webConfig(8443)},
+		AllowFunnel: map[ipn.HostPort]bool{old: true},
+	})
+	if err := c.Withdraw(context.Background(), []int{8443}); err != nil {
+		t.Fatal(err)
+	}
+	if sc := f.config(t); sc.TCP != nil || sc.Web != nil || sc.AllowFunnel != nil {
+		t.Fatalf("left %+v", sc)
+	}
+}
+
+func TestRestoreTakesDownAServiceTheConfigDropped(t *testing.T) {
+	ctx := context.Background()
+	for name, services := range map[string]map[int]tailcfg.ServiceName{
+		"removed": nil,
+		"renamed": {5173: "svc:site"},
+	} {
+		c, f := newClient(t)
+		c.Services = map[int]tailcfg.ServiceName{5173: "svc:web"}
+		if err := c.Publish(ctx, []int{5173}); err != nil {
+			t.Fatal(err)
+		}
+		left, _ := c.Service(5173)
+		next := New()
+		next.lc.OmitAuth, next.lc.Dial = true, c.lc.Dial
+		next.Services = services
+		if err := next.Restore(ctx, map[int]state.Service{5173: left}); err != nil {
+			t.Fatal(err)
+		}
+		if f.config(t).Services["svc:web"] != nil || len(f.adverts) != 0 {
+			t.Errorf("%s: svc:web still up: adverts %v", name, f.adverts)
+		}
+		if f.config(t).TCP[5173] == nil {
+			t.Errorf("%s: the port's own mapping went too", name)
+		}
+	}
+}
+
+func TestServiceAdvertisedByHandStaysAdvertisedInALaterRun(t *testing.T) {
+	ctx := context.Background()
+	c, f := newClient(t)
+	f.adverts = []string{"svc:web"}
+	c.Services = map[int]tailcfg.ServiceName{5173: "svc:web"}
+	if err := c.Publish(ctx, []int{5173}); err != nil {
+		t.Fatal(err)
+	}
+	left, _ := c.Service(5173)
+	next := New()
+	next.lc.OmitAuth, next.lc.Dial = true, c.lc.Dial
+	next.Services = c.Services
+	if err := next.Restore(ctx, map[int]state.Service{5173: left}); err != nil {
+		t.Fatal(err)
+	}
+	if err := next.Publish(ctx, []int{5173}); err != nil { // re-adopted
+		t.Fatal(err)
+	}
+	if err := next.Withdraw(ctx, []int{5173}); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(f.adverts, []string{"svc:web"}) {
+		t.Fatalf("advertised %v, want the user's kept", f.adverts)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -14,34 +15,51 @@ func TestRoundTrip(t *testing.T) {
 	if !errors.Is(err, ErrNoRecord) {
 		t.Fatalf("Load on a first run: %v, want ErrNoRecord", err)
 	}
-	if len(got) != 0 {
+	if len(got.Ports) != 0 {
 		t.Fatalf("Load = %v, want empty on a first run", got)
 	}
 
-	if err := s.Save([]int{5173, 3000}); err != nil {
+	want := Record{
+		Ports:    []int{3000, 5173, 8443},
+		Funnel:   []int{8443},
+		Closing:  []int{443},
+		Services: map[int]Service{5173: {Name: "svc:web", Advertised: true}},
+	}
+	if err := s.Save(Record{Ports: []int{5173, 8443, 3000}, Funnel: want.Funnel, Closing: want.Closing, Services: want.Services}); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
 	got, err = s.Load()
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if !got[3000] || !got[5173] || len(got) != 2 {
-		t.Fatalf("Load = %v, want 3000 and 5173", got)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Load = %+v, want %+v", got, want)
 	}
 
 	// Saving an empty set is how shutdown says "nothing of mine is left".
-	if err := s.Save(nil); err != nil {
+	if err := s.Save(Record{}); err != nil {
 		t.Fatalf("Save empty: %v", err)
 	}
-	if got, err = s.Load(); err != nil || len(got) != 0 {
+	if got, err = s.Load(); err != nil || len(got.Ports) != 0 {
 		t.Fatalf("Load = %v, %v, want empty", got, err)
+	}
+}
+
+func TestLoadReadsAFileFromBeforeRecords(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(path, []byte(`{"ports":[3000]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := New(path).Load()
+	if err != nil || !reflect.DeepEqual(got, Record{Ports: []int{3000}}) {
+		t.Fatalf("Load = %+v, %v, want port 3000 and nothing else", got, err)
 	}
 }
 
 func TestSaveLeavesNoTempFilesBehind(t *testing.T) {
 	dir := t.TempDir()
 	s := New(filepath.Join(dir, "state.json"))
-	if err := s.Save([]int{3000}); err != nil {
+	if err := s.Save(Record{Ports: []int{3000}}); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
 	entries, err := os.ReadDir(dir)
