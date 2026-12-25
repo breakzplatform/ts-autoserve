@@ -177,6 +177,9 @@ func (c *Client) Plan(ctx context.Context, ports []int, held state.Record) (stat
 func (c *Client) Publish(ctx context.Context, plan state.Record) error {
 	var add []tailcfg.ServiceName
 	err := c.mutate(ctx, slices.Sorted(maps.Keys(plan)), func(sc *ipn.ServeConfig, hp ipn.HostPort, port int) error {
+		if !plan[port].Mapping {
+			return fmt.Errorf("port %d is planned without a mapping", port)
+		}
 		if !free(sc, port) && !written(sc, port) {
 			return &TakenError{Port: port}
 		}

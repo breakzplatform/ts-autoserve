@@ -92,6 +92,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the order `ss` or `lsof` printed them in.
 - A process can no longer pass for another PID by naming itself like the `ss`
   output (`x",pid=1`).
+- A negative `interval` is refused at startup; it made the daemon panic.
 - `-dry-run` without `-once` took down the mappings of the running service when
   it stopped, or when their servers did. It now changes nothing, as documented.
 

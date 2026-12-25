@@ -328,6 +328,9 @@ func compile(cfg Config) (Config, error) {
 	if cfg.ReadyMaxWait != nil && *cfg.ReadyMaxWait < 0 {
 		return cfg, fmt.Errorf("ready_max_wait %v: want 0 (forever) or more", time.Duration(*cfg.ReadyMaxWait))
 	}
+	if cfg.Interval < 0 {
+		return cfg, fmt.Errorf("interval %v: want more than 0", cfg.Interval)
+	}
 	if cfg.Grace < 1 {
 		cfg.Grace = 1
 	}

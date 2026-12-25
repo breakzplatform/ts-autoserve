@@ -75,8 +75,15 @@ func TestLoadAddsWhatAnOlderReleaseWrote(t *testing.T) {
 	if err := os.WriteFile(old, []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	got, err = s.Load()
+	if want := (Record{8443: {Mapping: true, Funnel: true}}); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("garbled old file: Load = %+v, %v, want %+v", got, err, want)
+	}
+	if err := os.Remove(s.Path); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.Load(); err == nil || errors.Is(err, ErrNoRecord) {
-		t.Fatalf("Load = %v, want an error for a garbled old file", err)
+		t.Fatalf("Load = %v, want an error when the garbled old file is all there is", err)
 	}
 }
 

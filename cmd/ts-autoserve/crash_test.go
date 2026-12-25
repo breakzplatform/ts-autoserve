@@ -251,6 +251,7 @@ func TestRefusedStartTakesDownTheLastRun(t *testing.T) {
 		"Funnel no longer allowed": {yaml: shared, tags: []string{"tag:dev"}},
 		"node no longer tagged":    {yaml: shared, caps: funnelCaps},
 		"config garbled":           {yaml: "funnel_ports: [", caps: funnelCaps, tags: []string{"tag:dev"}},
+		"negative interval":        {yaml: shared + "interval: -1s\n", caps: funnelCaps, tags: []string{"tag:dev"}},
 		"config value invalid":     {yaml: "mode: nonsense\n", caps: funnelCaps, tags: []string{"tag:dev"}},
 	} {
 		t.Run(name, func(t *testing.T) {

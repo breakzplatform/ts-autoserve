@@ -456,28 +456,37 @@ func (d *Daemon) release(ctx context.Context, rec state.Record) error {
 // releaseLeaving makes one attempt at everything that has to go. It stays in the
 // state file until it has gone, for this run or the next one to try again.
 func (d *Daemon) releaseLeaving(ctx context.Context) {
-	rec := state.Record{}
+	// Apart, so that a service tailscaled will not stop advertising does not
+	// hold back ports that have none.
+	plain, withServices := state.Record{}, state.Record{}
 	for port, e := range d.owned {
-		if e.leaving {
-			rec[port] = e.grant
+		if !e.leaving {
+			continue
+		}
+		if len(e.grant.Services) == 0 {
+			plain[port] = e.grant
+		} else {
+			withServices[port] = e.grant
 		}
 	}
-	if len(rec) == 0 {
-		return
+	for _, rec := range []state.Record{plain, withServices} {
+		if len(rec) == 0 {
+			continue
+		}
+		ports := slices.Sorted(maps.Keys(rec))
+		if d.DryRun {
+			slog.Info("would withdraw", "ports", ports)
+		} else if err := d.release(ctx, rec); err != nil {
+			slog.Error("cannot withdraw; these ports may still be up; trying again on the next poll", "ports", ports, "err", err)
+			continue
+		} else {
+			slog.Info("withdrew what was left up", "ports", ports)
+		}
+		for _, port := range ports {
+			delete(d.owned, port)
+		}
+		d.dirty = true
 	}
-	ports := slices.Sorted(maps.Keys(rec))
-	if d.DryRun {
-		slog.Info("would withdraw", "ports", ports)
-	} else if err := d.release(ctx, rec); err != nil {
-		slog.Error("cannot withdraw; these ports may still be up; trying again on the next poll", "ports", ports, "err", err)
-		return
-	} else {
-		slog.Info("withdrew what was left up", "ports", ports)
-	}
-	for _, port := range ports {
-		delete(d.owned, port)
-	}
-	d.dirty = true
 }
 
 func (d *Daemon) remembered() (state.Record, error) {

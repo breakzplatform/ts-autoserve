@@ -2244,14 +2244,29 @@ func (p *halfReleased) Release(ctx context.Context, rec state.Record) error {
 	if err := p.fakePub.Release(ctx, rec); err != nil {
 		return err
 	}
-	return p.err
+	for _, g := range rec {
+		if len(g.Services) > 0 {
+			return p.err
+		}
+	}
+	return nil
+}
+
+func (p *halfReleased) Plan(ctx context.Context, ports []int, held state.Record) (state.Record, error) {
+	rec, err := p.fakePub.Plan(ctx, ports, held)
+	if g, ok := rec[5173]; ok {
+		g.Services = []state.Service{{Name: "svc:web", Advertised: true}}
+		rec[5173] = g
+	}
+	return rec, err
 }
 
 func TestServerBackAfterAHalfDoneWithdrawIsPublishedAgain(t *testing.T) {
 	ctx := context.Background()
 	cfg := testConfig(t)
 	cfg.Grace = 1
-	src := &fakeSource{ports: []int{3000}}
+	both := []int{3000, 5173}
+	src := &fakeSource{ports: both}
 	pub := &halfReleased{fakePub: newFakePub()}
 	d := New(cfg, []discover.Source{src}, pub, nil)
 	if err := d.Poll(ctx); err != nil {
@@ -2262,14 +2277,18 @@ func TestServerBackAfterAHalfDoneWithdrawIsPublishedAgain(t *testing.T) {
 	if err := d.Poll(ctx); err != nil {
 		t.Fatal(err)
 	}
-	pub.err = nil
-	src.ports = []int{3000}
-	for range 2 {
-		if err := d.Poll(ctx); err != nil {
-			t.Fatal(err)
-		}
+	src.ports = both
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
 	}
 	if !pub.published[3000] {
-		t.Fatal("the port stays down although its server is back")
+		t.Error("a port without a service waits for another port's service")
+	}
+	pub.err = nil
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !pub.published[5173] {
+		t.Error("the port stays down although its server is back")
 	}
 }

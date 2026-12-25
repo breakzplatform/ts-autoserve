@@ -108,6 +108,9 @@ func (s *Store) Load() (Record, error) {
 	if errors.Is(oldErr, ErrNoRecord) {
 		return rec, err
 	}
+	if err == nil {
+		return rec, nil // garbled or not, the old file knows nothing of a Funnel
+	}
 	return rec, oldErr
 }
 
