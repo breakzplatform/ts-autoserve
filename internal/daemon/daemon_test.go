@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -1943,6 +1944,20 @@ func (p *refusingPub) Publish(ctx context.Context, ports []int) error {
 	return p.fakePub.Publish(ctx, ports)
 }
 
+// Withdraw leaves port 3000 up, as the real client does with a changed mapping.
+func (p *refusingPub) Withdraw(ctx context.Context, ports []int) error {
+	was := p.published[3000]
+	open := p.public[3000]
+	err := p.fakePub.Withdraw(ctx, ports)
+	if was {
+		p.published[3000] = true
+	}
+	if open {
+		p.public[3000] = true
+	}
+	return err
+}
+
 func TestFunnelOpenedByHandOnOurMappingIsTheUsers(t *testing.T) {
 	for _, running := range []bool{true, false} {
 		src := &fakeSource{}
@@ -2022,7 +2037,11 @@ func TestPrivatePortWaitsForAnAnswerBeforeGoingPublic(t *testing.T) {
 }
 
 func TestContainerNotToBeSharedInheritsNoFunnel(t *testing.T) {
-	for name, next := range map[string]struct{ docker, host []discover.Listener }{
+	for name, next := range map[string]struct {
+		docker, host []discover.Listener
+		err          error
+	}{
+		"docker fails":    {host: []discover.Listener{{Port: 8443, Proc: "docker-proxy", PID: 9, Source: "host"}}, err: errors.New("docker is down")},
 		"opted out":       {docker: []discover.Listener{{Port: 8443, Proc: "quiet", Source: "docker", Skip: true}}},
 		"not listed yet":  {host: []discover.Listener{{Port: 8443, Proc: "docker-proxy", PID: 9, Source: "host"}}},
 		"unnamed process": {host: []discover.Listener{{Port: 8443, Source: "host"}}},
@@ -2042,7 +2061,7 @@ func TestContainerNotToBeSharedInheritsNoFunnel(t *testing.T) {
 		if !pub.public[8443] {
 			t.Fatal("not published")
 		}
-		docker.set(next.docker, nil)
+		docker.set(next.docker, next.err)
 		host.set(next.host, nil)
 		if err := d.Poll(ctx); err != nil {
 			t.Fatal(err)
@@ -2067,6 +2086,9 @@ func TestOurFunnelIsClosedOnAMappingTheUserTookOver(t *testing.T) {
 	}
 	if err := d.Poll(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	if !slices.Contains(inner.withdraws, 3000) {
+		t.Error("a service of the port was not taken back")
 	}
 	if inner.public[3000] || !inner.published[3000] {
 		t.Fatalf("public %v, published %v, want Funnel off and the mapping kept", inner.public, inner.published)
@@ -2107,5 +2129,39 @@ func TestReAdoptedServiceIsRecordedBeforeItGoesUp(t *testing.T) {
 	}
 	if inner.calls != 1 {
 		t.Fatalf("%d publishes, want 1", inner.calls)
+	}
+}
+
+func TestStalePortsStayRecordedUntilTheyAreGone(t *testing.T) {
+	cfg := testConfig(t)
+	pub := newFakePub()
+	pub.published[3000], pub.published[8443], pub.public[8443] = true, true, true
+	store := &fakeStore{ports: []int{3000, 8443}, last: state.Record{Funnel: []int{8443}}}
+	pub.onPublish = func([]int) { // a crash here leaves the next run this file
+		if !slices.Contains(store.rec.Ports, 8443) || !slices.Contains(store.rec.Funnel, 8443) {
+			t.Errorf("state = %+v, forgets 8443 while it is still public", store.rec)
+		}
+	}
+	d := New(cfg, []discover.Source{&fakeSource{ports: []int{3000}}}, pub, nil)
+	d.Store = store
+	if err := d.reclaim(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if pub.calls != 1 || pub.published[8443] || slices.Contains(store.rec.Ports, 8443) {
+		t.Fatalf("published %v, state %+v", pub.published, store.rec)
+	}
+}
+
+func TestDryRunClosesNoPendingFunnel(t *testing.T) {
+	pub := newFakePub()
+	pub.published[8443], pub.public[8443] = true, true
+	d := New(testConfig(t), []discover.Source{&fakeSource{}}, pub, nil)
+	d.Store = &fakeStore{last: state.Record{Closing: []int{8443}}}
+	d.DryRun = true
+	if err := d.Once(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !pub.public[8443] {
+		t.Fatal("a dry run turned Funnel off")
 	}
 }

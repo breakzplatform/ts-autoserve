@@ -272,7 +272,7 @@ func (d *Daemon) reclaim(ctx context.Context) error {
 		if !mine[port] && (recorded || !public[port] || !d.Cfg.Funnel[port]) {
 			d.foreign[port] = true
 			switch {
-			case public[port] && slices.Contains(rec.Closing, port) && !d.Cfg.Funnel[port]:
+			case public[port] && slices.Contains(rec.Closing, port):
 				d.closing[port] = true
 			case public[port] && recorded:
 				d.warn(ctx, port, fmt.Sprintf("port %d is open to the PUBLIC INTERNET through Funnel on a mapping ts-autoserve did not create, so it is left as it is. To close it: tailscale funnel --https=%d off", port, port))
@@ -310,10 +310,14 @@ func (d *Daemon) reclaim(ctx context.Context) error {
 			stale = append(stale, port) // its own mapping is gone, its service may not be
 		}
 	}
-	// Written down first, as for a new port: rewriting can put up a service.
+	// Written down first, as for a new port: rewriting can put up a service. The
+	// ports about to go stay in the file until they are gone.
 	d.dirty = true
-	d.flush()
-	if err := d.refresh(ctx); err != nil {
+	err = d.save(stale...)
+	if err == nil {
+		err = d.refresh(ctx)
+	}
+	if err != nil {
 		// Each may still carry the Funnel flag of the last run's config.
 		slog.Error("cannot rewrite re-adopted mappings; withdrawing them until that works", "err", err)
 		for _, e := range d.owned {
@@ -362,7 +366,7 @@ func (d *Daemon) closeUnclaimed(ctx context.Context, ports []int) {
 // off. They stay in the state file until it works, so a run that dies first
 // leaves the next one treating them as its own.
 func (d *Daemon) closeFunnels(ctx context.Context) {
-	if len(d.closing) == 0 {
+	if len(d.closing) == 0 || d.DryRun {
 		return
 	}
 	ports := slices.Sorted(maps.Keys(d.closing))
@@ -417,10 +421,19 @@ func (d *Daemon) publish(ctx context.Context, ports []int) ([]int, error) {
 		}
 		slog.Info("leaving a mapping it did not create", "port", taken.Port)
 		d.foreign[taken.Port] = true
-		if d.opened[taken.Port] && !d.Cfg.Funnel[taken.Port] {
+		if d.opened[taken.Port] {
 			d.closing[taken.Port] = true // the mapping is theirs, the Funnel was ours
 		}
-		delete(d.owned, taken.Port)
+		if d.owned[taken.Port] != nil {
+			// Leaves the mapping, which is no longer ours, and takes back a
+			// service that still is.
+			if err := d.Pub.Withdraw(ctx, []int{taken.Port}); err != nil {
+				slog.Error("cannot let go of a mapping the user changed; trying again on the next poll", "port", taken.Port, "err", err)
+				d.owned[taken.Port].unconfirmed = true
+			} else {
+				delete(d.owned, taken.Port)
+			}
+		}
 		d.dirty = true
 		ports = slices.DeleteFunc(slices.Clone(ports), func(p int) bool { return p == taken.Port })
 	}
@@ -871,6 +884,9 @@ func (d *Daemon) listening(ctx context.Context) (map[int]discover.Listener, erro
 			if l.MaybeDockerProxy() {
 				slog.Debug("withheld until Docker answers; may be Docker's proxy", "port", port, "proc", l.Proc)
 				delete(out, port)
+				if d.Cfg.Funnel[port] {
+					d.dropNow(port)
+				}
 			}
 		}
 	} else if d.hasSource(discover.DockerSource) {
