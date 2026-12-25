@@ -79,8 +79,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0.2.1 wrote is read once and removed. To go back to 0.2.1, stop the daemon
   first: 0.2.1 cannot clean up after a 0.3.0 that was killed.
 - When the daemon refuses to start (an invalid config, a port Funnel does not
-  allow, `services` on an untagged machine), it first withdraws what the last
-  run left up.
+  allow, `services` on an untagged machine) or fails while starting, it first
+  withdraws what the last run left up.
+- A Funnel port goes at once, without the grace period, when a source fails and
+  no other one still reports it.
 - Only one daemon runs per state file. A second one, `-once` included, exits
   with an error; `-dry-run` still works next to a running service.
 

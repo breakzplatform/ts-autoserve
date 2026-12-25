@@ -236,6 +236,15 @@ func (d *Daemon) watch(ctx context.Context) <-chan struct{} {
 // funnel_ports asks for it: Funnel goes off, the tailnet mapping stays, and the
 // owner is told.
 func (d *Daemon) reclaim(ctx context.Context) error {
+	err := d.takeStock(ctx)
+	if err != nil && d.Store != nil && !d.DryRun {
+		// The run ends here, so nobody would be watching what is up.
+		return errors.Join(err, Abandon(ctx, d.Pub, d.Store))
+	}
+	return err
+}
+
+func (d *Daemon) takeStock(ctx context.Context) error {
 	published, err := d.Pub.Published(ctx)
 	if err != nil {
 		return err
@@ -251,10 +260,7 @@ func (d *Daemon) reclaim(ctx context.Context) error {
 	}
 	listening, err := d.listening(ctx)
 	if err != nil {
-		if d.Store == nil || d.DryRun {
-			return err
-		}
-		return errors.Join(err, Abandon(ctx, d.Pub, d.Store))
+		return err
 	}
 
 	found := maps.Clone(published)
@@ -331,6 +337,13 @@ func (d *Daemon) warn(ctx context.Context, port int, text string) {
 // nobody would be watching those ports. As in reclaim, a state file that cannot
 // be read closes every Funnel and nothing else.
 func Abandon(ctx context.Context, pub Publisher, store Store) error {
+	if err := abandon(ctx, pub, store); err != nil {
+		return fmt.Errorf("cannot withdraw what the last run left up; it may still be reachable: %w", err)
+	}
+	return nil
+}
+
+func abandon(ctx context.Context, pub Publisher, store Store) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
 	rec, err := store.Load()
@@ -376,10 +389,7 @@ func (d *Daemon) refresh(ctx context.Context, ports []int) {
 			}
 		}
 	}
-	held := state.Record{}
-	for _, port := range ports {
-		held[port] = d.owned[port].grant
-	}
+	held := d.grants()
 	plan, err := d.Pub.Plan(ctx, ports, held)
 	if err != nil {
 		fail(err)
@@ -501,13 +511,18 @@ func (d *Daemon) save() error {
 	if d.Store == nil || d.DryRun {
 		return nil
 	}
+	return d.Store.Save(d.grants())
+}
+
+// grants is everything the daemon has up, or may have.
+func (d *Daemon) grants() state.Record {
 	rec := state.Record{}
 	for port, e := range d.owned {
 		if !e.grant.Empty() {
 			rec[port] = e.grant
 		}
 	}
-	return d.Store.Save(rec)
+	return rec
 }
 
 // flush writes the state file if what the daemon owns changed. A write that
@@ -557,7 +572,8 @@ func (d *Daemon) publishNew(ctx context.Context, live map[int]discover.Listener)
 	var fresh []int
 	for port := range live {
 		if e, ok := d.owned[port]; ok {
-			e.missing = 0
+			// Who listens can change without the port ever closing.
+			e.missing, e.proc, e.source = 0, live[port].Proc, live[port].Source
 			continue
 		}
 		if d.foreign[port] {
@@ -601,43 +617,23 @@ func (d *Daemon) publishNew(ctx context.Context, live map[int]discover.Listener)
 		return nil
 	}
 
-	// Written down first: a mapping the state file does not name looks like the
-	// user's to every later run, so it could never be cleaned up.
-	plan, err := d.Pub.Plan(ctx, fresh, nil)
+	// Apart, so that a service tailscaled will not advertise does not take down
+	// the ports that have none.
+	plan, err := d.Pub.Plan(ctx, fresh, d.grants())
 	if err != nil {
 		slog.Error("publish failed; trying again on the next poll", "ports", fresh, "err", err)
 		return nil
 	}
+	var plain, withServices []int
 	for _, port := range fresh {
-		l := live[port]
-		d.owned[port] = &entry{proc: l.Proc, source: l.Source, grant: plan[port]}
-	}
-	d.dirty = true
-	if err := d.save(); err != nil {
-		slog.Error("cannot write state; publishing nothing until it can be written", "ports", fresh, "err", err)
-		for _, port := range fresh {
-			delete(d.owned, port)
-		}
-		return nil
-	}
-	up, err := d.publish(ctx, fresh)
-	for _, port := range fresh {
-		if !slices.Contains(up, port) || errors.Is(err, tsserve.ErrNotWritten) {
-			delete(d.owned, port) // nothing of it went up
+		if len(plan[port].Services) == 0 {
+			plain = append(plain, port)
+		} else {
+			withServices = append(withServices, port)
 		}
 	}
-	if fresh = up; err != nil {
-		slog.Error("publish failed; trying again on the next poll", "ports", fresh, "err", err)
-		// Any other failure can come after the serve config was written, so the
-		// batch may be up, Funnel included.
-		for _, port := range fresh {
-			if e := d.owned[port]; e != nil {
-				e.leaving = true
-			}
-		}
-		d.releaseLeaving(ctx)
-		return nil
-	}
+	fresh = append(d.putUp(ctx, plain, plan, live), d.putUp(ctx, withServices, plan, live)...)
+	sort.Ints(fresh)
 	for _, port := range fresh {
 		l := live[port]
 		url, _ := d.Pub.URL(ctx, port)
@@ -652,6 +648,46 @@ func (d *Daemon) publishNew(ctx context.Context, live map[int]discover.Listener)
 		}
 	}
 	return fresh
+}
+
+// putUp publishes these ports in one batch and returns the ones that went up.
+func (d *Daemon) putUp(ctx context.Context, ports []int, plan state.Record, live map[int]discover.Listener) []int {
+	if len(ports) == 0 {
+		return nil
+	}
+	// Written down first: a mapping the state file does not name looks like the
+	// user's to every later run, so it could never be cleaned up.
+	for _, port := range ports {
+		l := live[port]
+		d.owned[port] = &entry{proc: l.Proc, source: l.Source, grant: plan[port]}
+	}
+	d.dirty = true
+	if err := d.save(); err != nil {
+		slog.Error("cannot write state; publishing nothing until it can be written", "ports", ports, "err", err)
+		for _, port := range ports {
+			delete(d.owned, port)
+		}
+		return nil
+	}
+	up, err := d.publish(ctx, ports)
+	for _, port := range ports {
+		if !slices.Contains(up, port) || errors.Is(err, tsserve.ErrNotWritten) {
+			delete(d.owned, port) // nothing of it went up
+		}
+	}
+	if err == nil {
+		return up
+	}
+	slog.Error("publish failed; trying again on the next poll", "ports", up, "err", err)
+	// Any other failure can come after the serve config was written, so the
+	// batch may be up, Funnel included.
+	for _, port := range up {
+		if e := d.owned[port]; e != nil {
+			e.leaving = true
+		}
+	}
+	d.releaseLeaving(ctx)
+	return nil
 }
 
 // answering keeps the ports whose server answers. Up to maxProbes of those due
@@ -804,7 +840,9 @@ func (d *Daemon) withdrawGone(ctx context.Context, live map[int]discover.Listene
 func (d *Daemon) expirePublic(ctx context.Context) {
 	assumed := map[int]discover.Listener{}
 	for port := range d.owned {
-		if !d.Cfg.Funnel[port] {
+		if d.Cfg.Funnel[port] {
+			d.dropNow(port)
+		} else {
 			assumed[port] = discover.Listener{}
 		}
 	}
@@ -862,6 +900,14 @@ func (d *Daemon) listening(ctx context.Context) (map[int]discover.Listener, erro
 		for _, l := range ls {
 			if _, dup := out[l.Port]; !dup {
 				out[l.Port] = l
+			}
+		}
+	}
+	// A public port nobody vouches for does not get the grace period.
+	if len(d.failing) > 0 {
+		for port := range d.owned {
+			if _, ok := out[port]; !ok && d.Cfg.Funnel[port] {
+				d.dropNow(port)
 			}
 		}
 	}

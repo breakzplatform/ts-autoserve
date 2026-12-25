@@ -408,42 +408,45 @@ func run(cfgPath, mode string, once, dryRun bool) error {
 }
 
 func start(ctx context.Context, pub *tsserve.Client, cfgPath, mode string, once, dryRun bool) error {
-	store := state.New(state.DefaultPath())
+	cfg, refused := load(cfgPath, mode)
+	store := state.New(state.DefaultPath()) // after load: the env file may move it
 	if !dryRun {
 		if err := store.Lock(); err != nil {
-			return err
+			return errors.Join(refused, err)
 		}
 	}
-	d, err := prepare(ctx, pub, store, cfgPath, mode, dryRun)
-	if err != nil {
-		if !dryRun {
-			if cleanup := daemon.Abandon(ctx, pub, store); cleanup != nil {
-				slog.Error("cannot withdraw what the last run left up; it may still be reachable", "err", cleanup)
-			}
+	var d *daemon.Daemon
+	if refused == nil {
+		d, refused = prepare(ctx, pub, store, cfg, dryRun)
+	}
+	if refused != nil {
+		if dryRun {
+			return refused
 		}
-		return err
+		return errors.Join(refused, daemon.Abandon(ctx, pub, store))
 	}
 	return execute(ctx, d, once)
 }
 
-// prepare reads the config and builds the daemon it describes.
-func prepare(ctx context.Context, pub *tsserve.Client, store *state.Store, cfgPath, mode string, dryRun bool) (*daemon.Daemon, error) {
+// load reads the config, and the env file it names.
+func load(cfgPath, mode string) (config.Config, error) {
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		return nil, err
+		return cfg, err
 	}
 	// -mode overrides the file for this run only; `service install -mode` is
 	// how a choice is made to stick.
 	if mode != "" {
 		if cfg.Mode, err = config.ParseMode(mode); err != nil {
-			return nil, err
+			return cfg, err
 		}
 	}
-
 	// Before anything reads a token: the env file is where it may live.
-	if err := config.ApplyEnvFile(cfg.EnvFile); err != nil {
-		return nil, err
-	}
+	return cfg, config.ApplyEnvFile(cfg.EnvFile)
+}
+
+// prepare builds the daemon the config describes.
+func prepare(ctx context.Context, pub *tsserve.Client, store *state.Store, cfg config.Config, dryRun bool) (*daemon.Daemon, error) {
 	notifiers, err := notify.FromConfig(cfg.Notify)
 	if err != nil {
 		return nil, err
@@ -452,7 +455,6 @@ func prepare(ctx context.Context, pub *tsserve.Client, store *state.Store, cfgPa
 	if err != nil {
 		return nil, err
 	}
-
 	d, err := newDaemon(ctx, cfg, pub, store, dryRun)
 	if err != nil {
 		return nil, err

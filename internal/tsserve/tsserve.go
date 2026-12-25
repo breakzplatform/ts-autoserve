@@ -147,12 +147,15 @@ func (c *Client) Plan(ctx context.Context, ports []int, held state.Record) (stat
 			continue
 		}
 		s := state.Service{Name: svc.String()}
-		i := slices.IndexFunc(held[port].Services, func(h state.Service) bool { return h.Name == s.Name })
-		if sc.Services[svc] != nil && (i < 0 || !c.serviceFree(sc, svc, port)) {
+		ours := slices.ContainsFunc(held[port].Services, func(h state.Service) bool { return h.Name == s.Name })
+		if sc.Services[svc] != nil && (!ours || !c.serviceFree(sc, svc, port)) {
 			slog.Warn("this service name is already in use; leaving it, and publishing the port without it", "service", svc, "port", port)
 			continue
 		}
-		s.Advertised = i >= 0 && held[port].Services[i].Advertised || !slices.Contains(prefs.AdvertiseServices, s.Name)
+		s.Advertised = !slices.Contains(prefs.AdvertiseServices, s.Name)
+		for _, g := range held { // on another port too, if the name is moving
+			s.Advertised = s.Advertised || slices.Contains(g.Services, state.Service{Name: s.Name, Advertised: true})
+		}
 		g := rec[port]
 		g.Services = []state.Service{s}
 		rec[port] = g

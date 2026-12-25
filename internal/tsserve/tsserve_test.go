@@ -874,3 +874,18 @@ func TestPublishAdvertisesOnlyWhatIsPlanned(t *testing.T) {
 		t.Fatalf("advertised %v, which the plan does not say is the daemon's", f.adverts)
 	}
 }
+
+// The service left port 5173, but the advertisement could not be taken back.
+func TestAuthorshipOfAnAdvertisementMovesWithTheService(t *testing.T) {
+	c, f := newClient(t)
+	c.Services = map[int]tailcfg.ServiceName{3000: "svc:web"}
+	f.adverts = []string{"svc:web"}
+	held := state.Record{5173: {Services: []state.Service{{Name: "svc:web", Advertised: true}}}}
+	plan, err := c.Plan(context.Background(), []int{3000}, held)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := plan[3000].Services; len(s) != 1 || !s[0].Advertised {
+		t.Fatalf("planned %+v, want svc:web advertised by the daemon", s)
+	}
+}

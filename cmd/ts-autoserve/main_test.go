@@ -62,6 +62,7 @@ type fakeTailscaled struct {
 	tags      []string
 	adverts   []string
 	prefsFail bool
+	readsFail int // serve config reads to refuse
 	serve     []byte
 	power     *power // nil: never dies
 	onWrite   func() // called with mu held, after every change
@@ -115,6 +116,11 @@ func (f *fakeTailscaled) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/localapi/v0/serve-config":
 		switch r.Method {
 		case http.MethodGet:
+			if f.readsFail > 0 {
+				f.readsFail--
+				http.Error(w, "busy", http.StatusInternalServerError)
+				return
+			}
 			w.Header().Set("Etag", etag(f.serve))
 			w.Write(f.serve)
 		case http.MethodPost:
@@ -151,7 +157,15 @@ func (f *fakeTailscaled) config(t *testing.T) ipn.ServeConfig {
 func startDaemon(t *testing.T, f *fakeTailscaled, yaml string) (*daemon.Daemon, error) {
 	t.Helper()
 	dir, pub := f.connect(t)
-	return prepare(context.Background(), pub, state.New(state.DefaultPath()), writeConfig(t, dir, yaml), "", false)
+	return prepareFrom(context.Background(), pub, state.New(state.DefaultPath()), writeConfig(t, dir, yaml))
+}
+
+func prepareFrom(ctx context.Context, pub *tsserve.Client, store *state.Store, path string) (*daemon.Daemon, error) {
+	cfg, err := load(path, "")
+	if err != nil {
+		return nil, err
+	}
+	return prepare(ctx, pub, store, cfg, false)
 }
 
 // connect serves f on a unix socket, with a state directory of its own.
@@ -263,9 +277,7 @@ func TestServiceGoesOnThroughTheWiring(t *testing.T) {
 	}
 }
 
-// A failure to advertise comes after the serve config is written. The Funnel
-// port in the same batch must not stay public on the strength of that write.
-func TestFailedAdvertiseTakesThePublicPortBackDown(t *testing.T) {
+func TestFailedAdvertiseTakesOnlyThatPortBackDown(t *testing.T) {
 	f := &fakeTailscaled{caps: funnelCaps, tags: []string{"tag:dev"}, prefsFail: true}
 	d, err := startDaemon(t, f, "mode: dev\ndev_ports: [\"5173\"]\nready_timeout: 0\nfunnel_ports: [\"8443\"]\nservices: {\"5173\": web}\n")
 	if err != nil {
@@ -276,9 +288,8 @@ func TestFailedAdvertiseTakesThePublicPortBackDown(t *testing.T) {
 	if err := d.Poll(ctx); err != nil {
 		t.Fatal(err)
 	}
-	sc := f.config(t)
-	if len(sc.AllowFunnel) != 0 || sc.TCP[8443] != nil {
-		t.Fatalf("after a failed advertise: %+v, want nothing up", sc)
+	if sc := f.config(t); sc.TCP[5173] != nil || len(sc.Services) != 0 || !sc.AllowFunnel[hostPort(8443)] {
+		t.Fatalf("after a failed advertise: %+v, want 5173 down and 8443 up", sc)
 	}
 
 	f.mu.Lock()
@@ -287,7 +298,7 @@ func TestFailedAdvertiseTakesThePublicPortBackDown(t *testing.T) {
 	if err := d.Poll(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if sc := f.config(t); !sc.AllowFunnel[hostPort(8443)] {
+	if sc := f.config(t); sc.TCP[5173] == nil || sc.Services["svc:web"] == nil {
 		t.Fatalf("not retried once advertising worked: %+v", sc)
 	}
 }

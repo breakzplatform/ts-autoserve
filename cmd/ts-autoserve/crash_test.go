@@ -161,7 +161,7 @@ func (m *machine) run(name string, changes int, yaml string, steps ...[]int) int
 	defer stop()
 	pub, disk := m.pub(), state.New(state.DefaultPath())
 	store := mortalStore{disk, p}
-	d, err := prepare(ctx, pub, disk, writeConfig(m.t, m.dir, yaml), "", false)
+	d, err := prepareFrom(ctx, pub, disk, writeConfig(m.t, m.dir, yaml))
 	if err != nil {
 		daemon.Abandon(ctx, pub, store)
 		return p.spent
@@ -175,9 +175,12 @@ func (m *machine) run(name string, changes int, yaml string, steps ...[]int) int
 
 const (
 	immortal = math.MaxInt
-	// allUp is two state files, the serve config and the prefs: a run that dies
-	// here has just put everything up.
-	allUp = 4
+	// A run that dies after this many changes has just put everything up: a
+	// state file at startup, then a state file and the serve config for the
+	// plain ports, then those and the prefs for the ports with services.
+	allUp = 6
+	// The same, when every port has a service.
+	servicesUp = 4
 )
 
 func TestNothingIsOrphanedByACrash(t *testing.T) {
@@ -332,7 +335,7 @@ func (m *machine) tamper(change func(*ipn.ServeConfig)) {
 func TestServicesOnTwoPortsCanSwapNames(t *testing.T) {
 	m := newMachine(t)
 	both := []int{4000, 5173}
-	m.run("first run", allUp, shared, both, both, both)
+	m.run("first run", servicesUp, shared, both, both, both)
 	swapped := false
 	m.onWrite = func() {
 		m.checkRecorded()
@@ -354,7 +357,7 @@ func TestServicesOnTwoPortsCanSwapNames(t *testing.T) {
 func TestFunnelOpenedByHandDoesNotHideOurService(t *testing.T) {
 	m := newMachine(t)
 	web := []int{5173}
-	m.run("first run", allUp, shared, web, web, web)
+	m.run("first run", servicesUp, shared, web, web, web)
 	m.tamper(func(sc *ipn.ServeConfig) { sc.AllowFunnel[hostPort(5173)] = true })
 	m.onWrite = nil // the Funnel on 5173 is not the daemon's to record
 	m.run("second run", immortal, shared, web, web, web)
@@ -371,16 +374,53 @@ func TestFunnelOpenedByHandDoesNotHideOurService(t *testing.T) {
 func TestServiceTheUserAdvertisesLaterStaysAdvertised(t *testing.T) {
 	m := newMachine(t)
 	web := []int{5173}
-	m.run("first run", allUp, shared, web, web, web)
+	m.run("first run", servicesUp, shared, web, web, web)
 	moved := everything + "services: {\"3000\": web}\n"
 	m.run("moved, new port down", immortal, moved, web, web, web)
 	if slices.Contains(m.adverts, "svc:web") {
 		t.Fatalf("still advertised: %v", m.adverts)
 	}
-	m.onWrite = nil
+	served := false
+	m.onWrite = func() { served = served || strings.Contains(string(m.serve), "svc:web") }
 	m.adverts = append(m.adverts, "svc:web") // by hand
 	m.run("new port up, then gone", immortal, moved, []int{3000}, []int{3000}, nil, nil)
+	if !served {
+		t.Fatal("svc:web never came up on its new port")
+	}
 	if !slices.Contains(m.adverts, "svc:web") {
 		t.Fatal("took back an advertisement the user made")
+	}
+}
+
+func TestStartupThatFailsHalfwayTakesDownTheLastRun(t *testing.T) {
+	m := newMachine(t)
+	user := m.config(t)
+	m.run("first run", allUp, shared, shares, shares, shares)
+	m.power = nil
+	m.readsFail = 1
+	if err := start(context.Background(), m.pub(), writeConfig(t, m.dir, shared), "", false, false); err == nil {
+		t.Fatal("started")
+	}
+	if got := m.config(t); !reflect.DeepEqual(got, user) || len(m.adverts) != 1 {
+		t.Fatalf("left %+v, advertised %v", got, m.adverts)
+	}
+}
+
+func TestStateIsLookedForWhereTheEnvFilePutsIt(t *testing.T) {
+	m := newMachine(t)
+	m.onWrite = nil
+	elsewhere := filepath.Join(m.dir, "elsewhere")
+	env := filepath.Join(m.dir, "env")
+	if err := os.WriteFile(env, []byte("XDG_STATE_HOME="+elsewhere+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_STATE_HOME", "")
+	os.Unsetenv("XDG_STATE_HOME")
+	t.Setenv("HOME", m.dir)
+	if err := start(context.Background(), m.pub(), writeConfig(t, m.dir, "env_file: "+env+"\nport_range: [\"1\"]\nmode: dev\ndev_ports: [\"1\"]\n"), "", true, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(elsewhere, "ts-autoserve", "published.json")); err != nil {
+		t.Fatal(err)
 	}
 }

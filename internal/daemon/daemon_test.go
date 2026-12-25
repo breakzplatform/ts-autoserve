@@ -2292,3 +2292,86 @@ func TestServerBackAfterAHalfDoneWithdrawIsPublishedAgain(t *testing.T) {
 		t.Error("the port stays down although its server is back")
 	}
 }
+
+func TestPublicPortNobodyVouchesForGoesAtOnce(t *testing.T) {
+	down := errors.New("no answer")
+	for name, hostErr := range map[string]error{"every source fails": down, "the host does not see it": nil} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			cfg := testConfig(t)
+			cfg.Grace = 5
+			cfg.Funnel = map[int]bool{8443: true}
+			docker := &listSource{name: "docker", ls: []discover.Listener{{Port: 8443, Proc: "web", Source: "docker"}}}
+			host := &listSource{name: "host"}
+			pub := newFakePub()
+			pub.funnel = cfg.Funnel
+			d := New(cfg, []discover.Source{docker, host}, pub, nil)
+			if err := d.Poll(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if !pub.public[8443] {
+				t.Fatal("not published")
+			}
+			docker.set(nil, down)
+			host.set(nil, hostErr)
+			_ = d.Poll(ctx)
+			if pub.public[8443] {
+				t.Fatal("still public for the grace period")
+			}
+		})
+	}
+}
+
+func TestContainerAfterAHostServerAfterAContainer(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg.Grace = 5
+	docker := &listSource{name: "docker", ls: []discover.Listener{{Port: 3000, Proc: "web", Source: "docker"}}}
+	host := &listSource{name: "host"}
+	pub := newFakePub()
+	d := New(cfg, []discover.Source{docker, host}, pub, nil)
+	poll := func() {
+		t.Helper()
+		if err := d.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	poll()
+	docker.set(nil, nil)
+	host.set([]discover.Listener{{Port: 3000, Proc: "node", PID: 7, Source: "host"}}, nil)
+	poll()
+	docker.set(nil, errors.New("no answer"))
+	host.set([]discover.Listener{{Port: 3000, Source: "host"}}, nil)
+	poll()
+	if pub.published[3000] {
+		t.Fatal("took the new container for the first one")
+	}
+}
+
+func TestServiceThatCannotBeAdvertisedDoesNotHoldBackPlainPorts(t *testing.T) {
+	pub := &unadvertised{&halfReleased{fakePub: newFakePub()}}
+	d := New(testConfig(t), []discover.Source{&fakeSource{ports: []int{3000, 5173}}}, pub, nil)
+	for range 3 {
+		if err := d.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !pub.published[3000] || pub.published[5173] {
+		t.Fatalf("published %v, want only 3000", pub.published)
+	}
+}
+
+// unadvertised fails to publish anything with a service, after writing it.
+type unadvertised struct{ *halfReleased }
+
+func (p *unadvertised) Publish(ctx context.Context, plan state.Record) error {
+	if err := p.fakePub.Publish(ctx, plan); err != nil {
+		return err
+	}
+	for _, g := range plan {
+		if len(g.Services) > 0 {
+			return errors.New("prefs refused")
+		}
+	}
+	return nil
+}
