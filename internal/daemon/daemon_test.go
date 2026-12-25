@@ -142,7 +142,7 @@ func (f *fakeStore) Save(rec state.Record) error {
 	f.rec, f.last = rec, rec
 	f.saved = append(append([]int(nil), rec.Ports...), rec.Closing...)
 	slices.Sort(f.saved)
-	f.saved = slices.Compact(f.saved) // a port can be in both
+	f.saved = slices.Compact(f.saved)          // a port can be in both
 	f.ports = append([]int(nil), rec.Ports...) // the next run reads what this one wrote
 	f.saves++
 	return nil
