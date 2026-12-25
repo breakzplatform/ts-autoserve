@@ -77,3 +77,20 @@ func TestHTTPRejectsAClosedPort(t *testing.T) {
 		t.Fatal("HTTP: ready, want refused")
 	}
 }
+
+func TestCancelEndsASilentProbe(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	start := time.Now()
+	if err := HTTP(ctx, ln.Addr().String(), time.Minute); err == nil {
+		t.Fatal("a silent server is not ready")
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("returned %v after the context was cancelled", took)
+	}
+}

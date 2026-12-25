@@ -28,6 +28,9 @@ func HTTP(ctx context.Context, addr string, timeout time.Duration) error {
 		return err
 	}
 	defer conn.Close()
+	// Read does not watch ctx, and the daemon withdraws nothing on the way out
+	// until every probe is back.
+	defer context.AfterFunc(ctx, func() { conn.Close() })()
 	deadline, _ := ctx.Deadline()
 	if err := conn.SetDeadline(deadline); err != nil {
 		return err
