@@ -22,9 +22,10 @@ import (
 
 // Publisher is the part of the tailnet client the daemon needs.
 type Publisher interface {
-	// Plan reports what Publish would put up for these ports. It is written to
-	// the Store before Publish is called.
-	Plan(ctx context.Context, ports []int) (state.Record, error)
+	// Plan reports what Publish would put up for these ports, given what this
+	// daemon has up already. It is written to the Store before Publish is
+	// called.
+	Plan(ctx context.Context, ports []int, held state.Record) (state.Record, error)
 	// Publish puts up exactly what the plan says. It writes nothing if one of
 	// the ports turns out to be the user's, and says which with a
 	// *tsserve.TakenError.
@@ -375,17 +376,20 @@ func (d *Daemon) refresh(ctx context.Context, ports []int) {
 			}
 		}
 	}
-	plan, err := d.Pub.Plan(ctx, ports)
+	held := state.Record{}
+	for _, port := range ports {
+		held[port] = d.owned[port].grant
+	}
+	plan, err := d.Pub.Plan(ctx, ports, held)
 	if err != nil {
 		fail(err)
 		return
 	}
 	excess := state.Record{}
 	for _, port := range ports {
-		held := d.owned[port].grant
-		over := state.Grant{Funnel: held.Funnel && !plan[port].Funnel}
-		for _, s := range held.Services {
-			if service(plan[port], s.Name) == nil {
+		over := state.Grant{Funnel: held[port].Funnel && !plan[port].Funnel}
+		for _, s := range held[port].Services {
+			if !slices.ContainsFunc(plan[port].Services, func(p state.Service) bool { return p.Name == s.Name }) {
 				over.Services = append(over.Services, s)
 			}
 		}
@@ -399,19 +403,13 @@ func (d *Daemon) refresh(ctx context.Context, ports []int) {
 			return
 		}
 		// A service name that moves between two of these ports is free now.
-		if plan, err = d.Pub.Plan(ctx, ports); err != nil {
+		if plan, err = d.Pub.Plan(ctx, ports, held); err != nil {
 			fail(err)
 			return
 		}
 	}
 	for _, port := range ports {
-		e, want := d.owned[port], plan[port]
-		for _, s := range e.grant.Services {
-			if again := service(want, s.Name); again != nil && s.Advertised {
-				again.Advertised = true // it is on because this daemon turned it on
-			}
-		}
-		e.grant = want
+		d.owned[port].grant = plan[port]
 	}
 	if err := d.save(); err != nil {
 		fail(fmt.Errorf("write state: %w", err))
@@ -420,16 +418,6 @@ func (d *Daemon) refresh(ctx context.Context, ports []int) {
 	if _, err := d.publish(ctx, ports); err != nil {
 		fail(err)
 	}
-}
-
-// service finds a service by name in a grant.
-func service(g state.Grant, name string) *state.Service {
-	for i := range g.Services {
-		if g.Services[i].Name == name {
-			return &g.Services[i]
-		}
-	}
-	return nil
 }
 
 // publish writes these mappings, leaving out any that turn out to be the
@@ -606,7 +594,7 @@ func (d *Daemon) publishNew(ctx context.Context, live map[int]discover.Listener)
 
 	// Written down first: a mapping the state file does not name looks like the
 	// user's to every later run, so it could never be cleaned up.
-	plan, err := d.Pub.Plan(ctx, fresh)
+	plan, err := d.Pub.Plan(ctx, fresh, nil)
 	if err != nil {
 		slog.Error("publish failed; trying again on the next poll", "ports", fresh, "err", err)
 		return nil
@@ -779,6 +767,11 @@ func (d *Daemon) withdrawGone(ctx context.Context, live map[int]discover.Listene
 	ports := slices.Sorted(maps.Keys(expired))
 	if err := d.release(ctx, expired); err != nil {
 		slog.Error("withdraw failed", "ports", ports, "err", err)
+		for _, port := range ports {
+			// Part of it may be gone, so a server that comes back needs it
+			// published again, not kept.
+			d.owned[port].leaving = true
+		}
 		return
 	}
 	d.dirty = true
@@ -871,8 +864,8 @@ func (d *Daemon) listening(ctx context.Context) (map[int]discover.Listener, erro
 				slog.Debug("withheld until Docker answers; may be Docker's proxy", "port", port, "proc", l.Proc)
 				delete(out, port)
 				// A port Docker itself had named only waits out the failure. One
-				// that was a host server has been taken over by a container.
-				if e := d.owned[port]; d.Cfg.Funnel[port] || e != nil && e.source != discover.DockerSource && l.DockerProxy() {
+				// that was a host server may now be a container labelled to skip.
+				if e := d.owned[port]; d.Cfg.Funnel[port] || e != nil && e.source != discover.DockerSource {
 					d.dropNow(port)
 				}
 			}
@@ -885,7 +878,7 @@ func (d *Daemon) listening(ctx context.Context) (map[int]discover.Listener, erro
 			if l.Source != discover.DockerSource && l.DockerProxy() {
 				slog.Debug("withheld until Docker names the container behind the proxy", "port", port, "proc", l.Proc)
 				delete(out, port)
-				if d.Cfg.Funnel[port] {
+				if e := d.owned[port]; d.Cfg.Funnel[port] || e != nil && e.source != discover.DockerSource {
 					d.dropNow(port)
 				}
 			}
@@ -929,6 +922,9 @@ func (d *Daemon) withholdUnnamed(out map[int]discover.Listener) {
 		if d.now().Sub(u.since) < unnamedSettle {
 			slog.Debug("withheld; may be Docker's proxy", "port", port)
 			delete(out, port)
+			if e := d.owned[port]; e != nil && e.source != discover.DockerSource && e.proc != "" {
+				d.dropNow(port) // no longer the server it was
+			}
 			for _, src := range d.Sources {
 				if r, ok := src.(Refresher); ok {
 					r.Refresh() // an answer from before the port opened settles nothing

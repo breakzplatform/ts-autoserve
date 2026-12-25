@@ -116,14 +116,15 @@ func (c *Client) URL(ctx context.Context, port int) (string, error) {
 }
 
 // Plan reports what Publish would put up for these ports, for the caller to
-// write down first. A service whose name is taken is left out, and so is
-// advertising that is on already: neither is this client's to take back.
-func (c *Client) Plan(ctx context.Context, ports []int) (state.Record, error) {
+// write down first. held is what the caller has up already. Any other service
+// there, or advertisement, is the user's: a name that is taken is left out, and
+// advertising that is on is not the caller's to turn off.
+func (c *Client) Plan(ctx context.Context, ports []int, held state.Record) (state.Record, error) {
 	rec := state.Record{}
 	for _, port := range ports {
 		rec[port] = state.Grant{Mapping: true, Funnel: c.Funnel[port]}
 	}
-	if len(c.servicesOf(ports)) == 0 {
+	if !slices.ContainsFunc(ports, func(port int) bool { return c.Services[port] != "" }) {
 		return rec, nil
 	}
 	sc, err := c.lc.GetServeConfig(ctx)
@@ -145,12 +146,15 @@ func (c *Client) Plan(ctx context.Context, ports []int) (state.Record, error) {
 		if !ok {
 			continue
 		}
-		if !c.serviceFree(sc, svc, port) {
-			slog.Warn("this service name already serves something else; leaving it, and publishing the port without it", "service", svc, "port", port)
+		s := state.Service{Name: svc.String()}
+		i := slices.IndexFunc(held[port].Services, func(h state.Service) bool { return h.Name == s.Name })
+		if sc.Services[svc] != nil && (i < 0 || !c.serviceFree(sc, svc, port)) {
+			slog.Warn("this service name is already in use; leaving it, and publishing the port without it", "service", svc, "port", port)
 			continue
 		}
+		s.Advertised = i >= 0 && held[port].Services[i].Advertised || !slices.Contains(prefs.AdvertiseServices, s.Name)
 		g := rec[port]
-		g.Services = []state.Service{{Name: svc.String(), Advertised: !slices.Contains(prefs.AdvertiseServices, svc.String())}}
+		g.Services = []state.Service{s}
 		rec[port] = g
 	}
 	return rec, nil
@@ -201,7 +205,9 @@ func (c *Client) Publish(ctx context.Context, plan state.Record) error {
 				sc.Services = map[tailcfg.ServiceName]*ipn.ServiceConfig{}
 			}
 			sc.Services[svc] = c.serviceConfig(svc, port)
-			add = append(add, svc)
+			if s.Advertised {
+				add = append(add, svc)
+			}
 		}
 		return nil
 	})
@@ -316,16 +322,6 @@ func (c *Client) serviceConfig(svc tailcfg.ServiceName, port int) *ipn.ServiceCo
 			}},
 		},
 	}
-}
-
-func (c *Client) servicesOf(ports []int) []tailcfg.ServiceName {
-	var out []tailcfg.ServiceName
-	for _, port := range ports {
-		if svc, ok := c.Services[port]; ok {
-			out = append(out, svc)
-		}
-	}
-	return out
 }
 
 // serviceFree reports that the name serves nothing, or what Publish would write.

@@ -122,7 +122,7 @@ func (m *machine) checkRecorded() {
 			m.t.Errorf("%s: port %d is up and not recorded: %+v", m.last, port, rec)
 		}
 	}
-	for _, port := range []int{3000, 4000, 5173, 8443} {
+	for _, port := range []int{3000, 4000, 5173, 8443, 10000} {
 		if sc.AllowFunnel[hostPort(port)] && !rec[port].Funnel {
 			m.t.Errorf("%s: port %d is public and not recorded: %+v", m.last, port, rec)
 		}
@@ -182,6 +182,7 @@ const (
 
 func TestNothingIsOrphanedByACrash(t *testing.T) {
 	all := []int{3000, 4000, 5173, 8443}
+	later := append(slices.Clone(all), 10000)
 	for _, next := range []struct {
 		name, yaml string
 		noFunnel   bool // the tailnet stopped allowing Funnel
@@ -214,7 +215,7 @@ func TestNothingIsOrphanedByACrash(t *testing.T) {
 					m.tags = nil
 				}
 				m.mu.Unlock()
-				b := m.run("second run", second, next.yaml, all, all, []int{3000}, []int{3000})
+				b := m.run("second run", second, next.yaml, later, later, []int{3000}, []int{3000})
 				m.run("last run", immortal, everything, nil, nil)
 				if got := m.config(t); !reflect.DeepEqual(got, user) {
 					t.Errorf("dead after %d and %d changes: left %+v", first, second, got)

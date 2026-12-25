@@ -51,7 +51,7 @@ func (f *fakePub) write(plan state.Record) {
 	}
 }
 
-func (f *fakePub) Plan(_ context.Context, ports []int) (state.Record, error) {
+func (f *fakePub) Plan(_ context.Context, ports []int, _ state.Record) (state.Record, error) {
 	rec := state.Record{}
 	for _, port := range ports {
 		rec[port] = state.Grant{Mapping: true, Funnel: f.funnel[port]}
@@ -1804,8 +1804,8 @@ type namingPub struct {
 	names map[int]string
 }
 
-func (n namingPub) Plan(ctx context.Context, ports []int) (state.Record, error) {
-	rec, err := n.fakePub.Plan(ctx, ports)
+func (n namingPub) Plan(ctx context.Context, ports []int, held state.Record) (state.Record, error) {
+	rec, err := n.fakePub.Plan(ctx, ports, held)
 	for port := range n.names {
 		if g, ok := rec[port]; ok {
 			g.Services = []state.Service{{Name: "svc:web"}}
@@ -2108,8 +2108,8 @@ func TestOurFunnelIsClosedOnAMappingTheUserTookOver(t *testing.T) {
 // keeperPub is a fakePub with a service on every port.
 type keeperPub struct{ *fakePub }
 
-func (p keeperPub) Plan(ctx context.Context, ports []int) (state.Record, error) {
-	rec, err := p.fakePub.Plan(ctx, ports)
+func (p keeperPub) Plan(ctx context.Context, ports []int, held state.Record) (state.Record, error) {
+	rec, err := p.fakePub.Plan(ctx, ports, held)
 	for port, g := range rec {
 		g.Services = []state.Service{{Name: "svc:web"}}
 		rec[port] = g
@@ -2196,23 +2196,80 @@ func TestStaleFunnelIsClosedEvenIfTheMappingIsLeft(t *testing.T) {
 	}
 }
 
-func TestContainerTakingAHostPortWhileDockerFailsIsDroppedAtOnce(t *testing.T) {
+func TestContainerTakingAHostPortIsDroppedAtOnce(t *testing.T) {
+	down := errors.New("docker is down")
+	for name, tc := range map[string]struct {
+		proc   string
+		docker error // nil: it answers, but its list is behind
+	}{
+		"proxy, docker down":     {"docker-proxy", down},
+		"no name, docker down":   {"", down},
+		"proxy, docker behind":   {"docker-proxy", nil},
+		"no name, docker behind": {"", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			cfg := testConfig(t)
+			cfg.Grace = 5
+			docker := &listSource{name: "docker"}
+			host := &listSource{name: "host", ls: []discover.Listener{{Port: 3000, Proc: "node", PID: 7, Source: "host"}}}
+			pub := newFakePub()
+			d := New(cfg, []discover.Source{docker, host}, pub, nil)
+			if err := d.Poll(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if !pub.published[3000] {
+				t.Fatal("not published")
+			}
+			docker.set(nil, tc.docker)
+			host.set([]discover.Listener{{Port: 3000, Proc: tc.proc, Source: "host"}}, nil)
+			if err := d.Poll(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if pub.published[3000] {
+				t.Fatal("the old mapping still reaches a container that may have opted out")
+			}
+		})
+	}
+}
+
+// halfReleased takes the mapping down and then fails, as the real client does
+// when tailscaled refuses the advertisement change.
+type halfReleased struct {
+	*fakePub
+	err error
+}
+
+func (p *halfReleased) Release(ctx context.Context, rec state.Record) error {
+	if err := p.fakePub.Release(ctx, rec); err != nil {
+		return err
+	}
+	return p.err
+}
+
+func TestServerBackAfterAHalfDoneWithdrawIsPublishedAgain(t *testing.T) {
 	ctx := context.Background()
 	cfg := testConfig(t)
-	cfg.Grace = 5
-	docker := &listSource{name: "docker"}
-	host := &listSource{name: "host", ls: []discover.Listener{{Port: 3000, Proc: "node", PID: 7, Source: "host"}}}
-	pub := newFakePub()
-	d := New(cfg, []discover.Source{docker, host}, pub, nil)
+	cfg.Grace = 1
+	src := &fakeSource{ports: []int{3000}}
+	pub := &halfReleased{fakePub: newFakePub()}
+	d := New(cfg, []discover.Source{src}, pub, nil)
 	if err := d.Poll(ctx); err != nil {
 		t.Fatal(err)
 	}
-	docker.set(nil, errors.New("docker is down"))
-	host.set([]discover.Listener{{Port: 3000, Proc: "docker-proxy", PID: 9, Source: "host"}}, nil)
+	pub.err = errors.New("prefs refused")
+	src.ports = nil
 	if err := d.Poll(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if pub.published[3000] {
-		t.Fatal("the old mapping still reaches a container that may have opted out")
+	pub.err = nil
+	src.ports = []int{3000}
+	for range 2 {
+		if err := d.Poll(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !pub.published[3000] {
+		t.Fatal("the port stays down although its server is back")
 	}
 }

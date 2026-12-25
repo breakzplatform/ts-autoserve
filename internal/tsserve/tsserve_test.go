@@ -147,7 +147,7 @@ type testClient struct {
 }
 
 func (c *testClient) Publish(ctx context.Context, ports []int) error {
-	plan, err := c.Plan(ctx, ports)
+	plan, err := c.Plan(ctx, ports, c.rec)
 	if err != nil {
 		return err
 	}
@@ -833,5 +833,44 @@ func TestPublishPutsUpOnlyWhatWasPlanned(t *testing.T) {
 	}
 	if sc := f.config(t); sc.AllowFunnel != nil || sc.Services != nil || len(f.adverts) != 0 {
 		t.Fatalf("published more than the plan: %+v, adverts %v", sc, f.adverts)
+	}
+}
+
+func TestAnIdenticalServiceMadeByHandIsTheUsers(t *testing.T) {
+	ctx := context.Background()
+	c, f := newClient(t)
+	c.Services = map[int]tailcfg.ServiceName{5173: "svc:web"}
+	if err := c.Publish(ctx, []int{5173}); err != nil {
+		t.Fatal(err)
+	}
+	// The same config, but nothing recorded: someone else made it.
+	c.rec = state.Record{}
+	plan, err := c.Plan(ctx, []int{5173}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Release(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	if f.config(t).Services["svc:web"] == nil || len(f.adverts) != 1 {
+		t.Fatalf("took a service it did not make: %+v, advertised %v", f.config(t).Services, f.adverts)
+	}
+}
+
+func TestPublishAdvertisesOnlyWhatIsPlanned(t *testing.T) {
+	ctx := context.Background()
+	c, f := newClient(t)
+	c.Services = map[int]tailcfg.ServiceName{5173: "svc:web"}
+	f.adverts = []string{"svc:web"} // by hand, and gone before Publish
+	plan, err := c.Plan(ctx, []int{5173}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.adverts = nil
+	if err := c.Client.Publish(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.adverts) != 0 {
+		t.Fatalf("advertised %v, which the plan does not say is the daemon's", f.adverts)
 	}
 }

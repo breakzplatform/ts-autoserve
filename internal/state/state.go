@@ -26,21 +26,35 @@ var ErrNoRecord = errors.New("no state file")
 // Store is the file the daemon keeps its published ports in.
 type Store struct {
 	Path string
+	old  string   // the file releases before 0.3.0 use, if any
 	lock *os.File // held open: closing it, or exiting, releases the lock
 }
 
 // New returns a store backed by path.
-func New(path string) *Store { return &Store{Path: path} }
+func New(path string) *Store {
+	s := &Store{Path: path}
+	if filepath.Base(path) == fileName {
+		s.old = filepath.Join(filepath.Dir(path), oldFileName)
+	}
+	return s
+}
+
+// Releases before 0.3.0 keep a list of ports in a file of their own. They would
+// drop everything else from this one, and with it who opened a Funnel.
+const (
+	fileName    = "published.json"
+	oldFileName = "state.json"
+)
 
 // DefaultPath is where the state file lives. It goes under the state
 // directory rather than next to config.yaml: nobody edits this by hand, and it
 // is not worth syncing between machines.
 func DefaultPath() string {
 	if dir := os.Getenv("XDG_STATE_HOME"); dir != "" {
-		return filepath.Join(dir, "ts-autoserve", "state.json")
+		return filepath.Join(dir, "ts-autoserve", fileName)
 	}
 	if home, err := os.UserHomeDir(); err == nil {
-		return filepath.Join(home, ".local", "state", "ts-autoserve", "state.json")
+		return filepath.Join(home, ".local", "state", "ts-autoserve", fileName)
 	}
 	return "ts-autoserve-state.json"
 }
@@ -75,28 +89,41 @@ type Service struct {
 	Advertised bool `json:"advertised,omitempty"`
 }
 
-// file is the JSON form. Releases before 0.3.0 read and write only Ports.
+// file is the JSON form. The old file has only Ports.
 type file struct {
 	Ports    []int             `json:"ports"`
 	Funnel   []int             `json:"funnel,omitempty"`
 	Services map[int][]Service `json:"services,omitempty"`
 }
 
-// Load reports what the last run wrote down. Without a file it returns an empty
-// record and ErrNoRecord.
+// Load reports what the last run wrote down, and what an older release did
+// since. Without either file it returns an empty record and ErrNoRecord.
 func (s *Store) Load() (Record, error) {
-	data, err := os.ReadFile(s.Path)
+	rec := Record{}
+	err := load(s.Path, rec)
+	if s.old == "" || err != nil && !errors.Is(err, ErrNoRecord) {
+		return rec, err
+	}
+	oldErr := load(s.old, rec)
+	if errors.Is(oldErr, ErrNoRecord) {
+		return rec, err
+	}
+	return rec, oldErr
+}
+
+// load adds what a file names to rec.
+func load(path string, rec Record) error {
+	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return Record{}, ErrNoRecord
+		return ErrNoRecord
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", s.Path, err)
+		return fmt.Errorf("read %s: %w", path, err)
 	}
 	var f file
 	if err := json.Unmarshal(data, &f); err != nil {
-		return nil, fmt.Errorf("%s: %w", s.Path, err)
+		return fmt.Errorf("%s: %w", path, err)
 	}
-	rec := Record{}
 	for _, port := range f.Ports {
 		g := rec[port]
 		g.Mapping = true
@@ -112,7 +139,7 @@ func (s *Store) Load() (Record, error) {
 		g.Services = services
 		rec[port] = g
 	}
-	return rec, nil
+	return nil
 }
 
 // Save replaces the file with this record.
@@ -163,7 +190,24 @@ func (s *Store) Save(rec Record) error {
 	if err := os.Chmod(tmp.Name(), 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), s.Path)
+	if err := os.Rename(tmp.Name(), s.Path); err != nil {
+		return err
+	}
+	// The rename has to be on disk too before anything goes up on its word.
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	if err := d.Sync(); err != nil {
+		return fmt.Errorf("sync %s: %w", dir, err)
+	}
+	if s.old != "" {
+		if err := os.Remove(s.old); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 // ErrLocked means another process is using the state file.

@@ -75,7 +75,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The state file names each part of what is published (the mapping, its Funnel,
   its service, the advertisement), is written before that part goes up and
   trimmed only after it is gone. A daemon killed at any point leaves the next
-  run enough to clean up. The file 0.2.1 wrote is still read.
+  run enough to clean up. It is a new file, `published.json`; the `state.json`
+  0.2.1 wrote is read once and removed. To go back to 0.2.1, stop the daemon
+  first: 0.2.1 cannot clean up after a 0.3.0 that was killed.
 - When the daemon refuses to start (an invalid config, a port Funnel does not
   allow, `services` on an untagged machine), it first withdraws what the last
   run left up.

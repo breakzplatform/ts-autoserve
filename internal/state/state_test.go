@@ -9,7 +9,7 @@ import (
 )
 
 func TestRoundTrip(t *testing.T) {
-	s := New(filepath.Join(t.TempDir(), "sub", "state.json"))
+	s := New(filepath.Join(t.TempDir(), "sub", fileName))
 
 	got, err := s.Load()
 	if !errors.Is(err, ErrNoRecord) {
@@ -45,20 +45,44 @@ func TestRoundTrip(t *testing.T) {
 	}
 }
 
-func TestLoadReadsAFileFromBeforeRecords(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
-	if err := os.WriteFile(path, []byte(`{"ports":[3000]}`), 0o600); err != nil {
+func TestLoadAddsWhatAnOlderReleaseWrote(t *testing.T) {
+	dir := t.TempDir()
+	old := filepath.Join(dir, oldFileName)
+	if err := os.WriteFile(old, []byte(`{"ports":[3000]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	got, err := New(path).Load()
+	s := New(filepath.Join(dir, fileName))
+	got, err := s.Load()
 	if err != nil || !reflect.DeepEqual(got, Record{3000: {Mapping: true}}) {
-		t.Fatalf("Load = %+v, %v, want port 3000 and nothing else", got, err)
+		t.Fatalf("after an upgrade: Load = %+v, %v, want port 3000 and nothing else", got, err)
+	}
+	if err := s.Save(Record{8443: {Mapping: true, Funnel: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Fatalf("the old file is still there: %v", err)
+	}
+
+	// Back to 0.2.1 for a while, and here again: the Funnel is still known.
+	if err := os.WriteFile(old, []byte(`{"ports":[3000,8443]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.Load()
+	if want := (Record{3000: {Mapping: true}, 8443: {Mapping: true, Funnel: true}}); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("after a downgrade: Load = %+v, %v, want %+v", got, err, want)
+	}
+
+	if err := os.WriteFile(old, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Load(); err == nil || errors.Is(err, ErrNoRecord) {
+		t.Fatalf("Load = %v, want an error for a garbled old file", err)
 	}
 }
 
 func TestSaveLeavesNoTempFilesBehind(t *testing.T) {
 	dir := t.TempDir()
-	s := New(filepath.Join(dir, "state.json"))
+	s := New(filepath.Join(dir, fileName))
 	if err := s.Save(Record{3000: {Mapping: true}}); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
@@ -66,13 +90,13 @@ func TestSaveLeavesNoTempFilesBehind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 || entries[0].Name() != "state.json" {
-		t.Errorf("directory holds %v, want only state.json", entries)
+	if len(entries) != 1 || entries[0].Name() != fileName {
+		t.Errorf("directory holds %v, want only the state file", entries)
 	}
 }
 
 func TestLoadRejectsAGarbledFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
+	path := filepath.Join(t.TempDir(), fileName)
 	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +108,7 @@ func TestLoadRejectsAGarbledFile(t *testing.T) {
 }
 
 func TestOnlyOneHolderOfTheLock(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "sub", "state.json")
+	path := filepath.Join(t.TempDir(), "sub", fileName)
 	first, second := New(path), New(path)
 	if err := first.Lock(); err != nil {
 		t.Fatal(err)

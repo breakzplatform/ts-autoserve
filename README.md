@@ -391,10 +391,11 @@ The daemon looks for the file in this order:
 
 `-config` overrides the search.
 
-The daemon also keeps a state file at `$XDG_STATE_HOME/ts-autoserve/state.json`
-(or `~/.local/state/ts-autoserve/state.json`) that records which mappings it
+The daemon also keeps a state file at `$XDG_STATE_HOME/ts-autoserve/published.json`
+(or `~/.local/state/ts-autoserve/published.json`) that records which mappings it
 created. Don't edit it. If you delete it, the daemon forgets which mappings were
-its own and won't clean up any of them.
+its own and won't clean up any of them. Releases before 0.3.0 keep `state.json`
+there instead; it is read once after an upgrade and removed.
 
 The webhook receives one JSON object per event:
 
