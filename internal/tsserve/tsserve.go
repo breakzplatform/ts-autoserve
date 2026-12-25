@@ -109,7 +109,7 @@ func (c *Client) CheckServices(ctx context.Context) error {
 		return fmt.Errorf("tailscale status: %w", err)
 	}
 	if st.Self == nil || st.Self.Tags == nil || st.Self.Tags.Len() == 0 {
-		return fmt.Errorf("Tailscale Services need this machine to be a tagged node, and it is not (see https://tailscale.com/kb/1552/tailscale-services)")
+		return fmt.Errorf("services: this machine must be a tagged node, and it is not (see https://tailscale.com/kb/1552/tailscale-services)")
 	}
 	return nil
 }
