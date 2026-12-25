@@ -2165,3 +2165,38 @@ func TestDryRunClosesNoPendingFunnel(t *testing.T) {
 		t.Fatal("a dry run turned Funnel off")
 	}
 }
+
+func TestStaleFunnelIsClosedEvenIfTheMappingIsLeft(t *testing.T) {
+	inner := newFakePub()
+	inner.published[3000], inner.public[3000] = true, true
+	pub := &refusingPub{fakePub: inner} // Withdraw leaves 3000, edited by the user
+	d := New(testConfig(t), []discover.Source{&fakeSource{}}, pub, nil)
+	d.Store = &fakeStore{ports: []int{3000}, last: state.Record{Funnel: []int{3000}}}
+	if err := d.Once(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if inner.public[3000] || !inner.published[3000] {
+		t.Fatalf("public %v, published %v, want Funnel off and the mapping kept", inner.public, inner.published)
+	}
+}
+
+func TestContainerTakingAHostPortWhileDockerFailsIsDroppedAtOnce(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg.Grace = 5
+	docker := &listSource{name: "docker"}
+	host := &listSource{name: "host", ls: []discover.Listener{{Port: 3000, Proc: "node", PID: 7, Source: "host"}}}
+	pub := newFakePub()
+	d := New(cfg, []discover.Source{docker, host}, pub, nil)
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	docker.set(nil, errors.New("docker is down"))
+	host.set([]discover.Listener{{Port: 3000, Proc: "docker-proxy", PID: 9, Source: "host"}}, nil)
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pub.published[3000] {
+		t.Fatal("the old mapping still reaches a container that may have opted out")
+	}
+}

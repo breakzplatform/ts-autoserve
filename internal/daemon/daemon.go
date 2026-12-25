@@ -304,6 +304,11 @@ func (d *Daemon) reclaim(ctx context.Context) error {
 			continue
 		}
 		stale = append(stale, port)
+		if opened[port] && public[port] {
+			// Withdraw leaves a mapping the user has changed, Funnel included.
+			// The Funnel is still ours to close.
+			d.closing[port] = true
+		}
 	}
 	for port := range rec.Services {
 		if mine[port] && !found[port] {
@@ -884,7 +889,9 @@ func (d *Daemon) listening(ctx context.Context) (map[int]discover.Listener, erro
 			if l.MaybeDockerProxy() {
 				slog.Debug("withheld until Docker answers; may be Docker's proxy", "port", port, "proc", l.Proc)
 				delete(out, port)
-				if d.Cfg.Funnel[port] {
+				// A port Docker itself had named only waits out the failure. One
+				// that was a host server has been taken over by a container.
+				if e := d.owned[port]; d.Cfg.Funnel[port] || e != nil && e.source != discover.DockerSource && l.DockerProxy() {
 					d.dropNow(port)
 				}
 			}
