@@ -10,8 +10,43 @@ Published ports are reachable by **every device and user in your tailnet**, and
 by anyone those users have shared a device with. Tailscale terminates TLS and
 applies your policy file; it does not add authentication to an app that has none.
 
-The daemon never uses Funnel, so nothing is exposed to the public internet unless
-you configure Funnel yourself.
+Nothing goes on the public internet unless you list its port in `funnel_ports`.
+No mode does it, a range can't do it, and the daemon refuses to start if the
+tailnet doesn't allow Funnel on a listed port. A Funnel port is reachable by
+anyone who has the URL, with no login: Tailscale adds TLS, not authentication.
+The daemon logs a warning for each one at startup, and its "up" notification
+says it is public.
+
+When anything is uncertain, a port ends up not public. The daemon writes a port
+to its state file before publishing it, and publishes nothing while it can't. A
+publish or withdraw that fails is rolled back and retried until it works. At
+startup it reads the real Funnel state from the serve config:
+
+| Public port at startup | What happens |
+|---|---|
+| In the state file, server running, in `funnel_ports` | stays public |
+| In the state file, no longer in `funnel_ports` | rewritten tailnet-only |
+| In the state file, server stopped | withdrawn |
+| Not in the state file, or no state file yet | yours: left alone, with a warning naming it |
+| State file unreadable, in `funnel_ports`, server running | adopted, stays public, with a warning naming it |
+| State file unreadable, in `funnel_ports`, server stopped | withdrawn, with a warning naming it |
+| State file unreadable, not in `funnel_ports` | Funnel off, tailnet mapping kept, with a warning naming it |
+
+**Killing the daemon without restarting it leaves its mappings up, Funnel
+included.** `SIGKILL`, a crash, a power cut, or a service manager that gives up
+restarting it: nothing is left running to withdraw them, and tailscaled keeps
+serving what is in its serve config, across reboots too. They are cleaned up the
+next time the daemon starts, and not before. A normal stop (`SIGTERM`, Ctrl-C,
+`ts-autoserve service uninstall`) withdraws them, unless tailscaled refuses, in
+which case the next start does. If you won't be starting it again, check with
+`tailscale funnel status`, and close anything left with `tailscale funnel reset`,
+which removes the rest of the serve config as well.
+
+A first run and a deleted state file look the same. Since every fresh install
+starts without one, a missing file counts as an empty record: a Funnel you
+opened by hand before the first run is left alone. The cost is on the other
+side: if the file of a daemon that died is deleted, its public ports are taken
+for yours and stay up until you close them; the warning names each one.
 
 ## The main risks
 
@@ -89,8 +124,12 @@ readable only by you (`chmod 600`).
 - Do not run it on a machine that holds production credentials in a service
   that happens to listen on a dev port.
 - Prefer `token_env` for the Telegram token; `chmod 600` the config.
-- Do not add Funnel to a published port without understanding that it makes the
-  service public to the internet, unauthenticated.
+- Do not list a port in `funnel_ports` unless the server behind it is fine to
+  show to the whole internet, unauthenticated. A dev server with a debug page or
+  an admin route is not. Remove the port from the list when you are done: on the
+  next start, the daemon turns Funnel off for it.
+- If the daemon was killed rather than stopped and won't be started again, check
+  `tailscale funnel status`: its Funnel mappings are still up.
 
 ## Reporting a vulnerability
 

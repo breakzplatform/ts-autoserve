@@ -11,23 +11,28 @@ func sample() Report {
 	return Build("laptop.example-tailnet.ts.net",
 		[]Published{
 			{Port: 8080, Proxy: "http://127.0.0.1:8080"},
-			{Port: 3000, Proxy: "http://127.0.0.1:3000"},
-			{Port: 443, Proxy: "http://localhost:5173"},
+			{Port: 3000, Proxy: "http://127.0.0.1:3000", ServiceURL: "https://web.example-tailnet.ts.net/"},
+			{Port: 443, Proxy: "http://localhost:5173", Funnel: true},
+			{Port: 8000, Proxy: "http://127.0.0.1:8000"},
 		},
-		map[int]bool{3000: true},
-		map[int]Process{3000: {PID: 812, Name: "node"}, 5173: {PID: 913, Name: "vite"}},
+		map[int]bool{3000: true, 8000: true},
+		map[int]Listening{
+			3000: {Process{PID: 812, Name: "node"}, "host"},
+			5173: {Process{PID: 913, Name: "vite"}, "host"},
+			8000: {Process{Name: "api"}, "docker"},
+		},
 		Service{Installed: true, Running: true, Detail: "pid 42", File: "/x/agent.plist"})
 }
 
 func TestBuildSortsAndMarksManaged(t *testing.T) {
 	r := sample()
-	if len(r.Endpoints) != 3 || r.Endpoints[0].Port != 443 || r.Endpoints[1].Port != 3000 {
+	if len(r.Endpoints) != 4 || r.Endpoints[0].Port != 443 || r.Endpoints[1].Port != 3000 {
 		t.Fatalf("endpoints not sorted by port: %+v", r.Endpoints)
 	}
 	if got := r.Endpoints[1].URL; got != "https://laptop.example-tailnet.ts.net:3000/" {
 		t.Errorf("url = %q", got)
 	}
-	if !r.Endpoints[1].Managed || r.Endpoints[0].Managed || r.Endpoints[2].Managed {
+	if !r.Endpoints[1].Managed || r.Endpoints[0].Managed || r.Endpoints[3].Managed {
 		t.Errorf("managed flags wrong: %+v", r.Endpoints)
 	}
 }
@@ -50,8 +55,22 @@ func TestBuildAttachesProcessOfProxyTarget(t *testing.T) {
 	}
 }
 
+func TestBuildNamesTheSource(t *testing.T) {
+	r := sample()
+	got := map[int]string{}
+	for _, e := range r.Endpoints {
+		got[e.Port] = e.Source
+	}
+	want := map[int]string{443: "host", 3000: "host", 8000: "docker", 8080: ""}
+	for port, src := range want {
+		if got[port] != src {
+			t.Errorf("port %d: source %q, want %q", port, got[port], src)
+		}
+	}
+}
+
 func TestBuildNoProcessForRemoteOrNonProxyTargets(t *testing.T) {
-	listening := map[int]Process{3000: {PID: 1, Name: "x"}}
+	listening := map[int]Listening{3000: {Process{PID: 1, Name: "x"}, "host"}}
 	r := Build("n.ts.net", []Published{
 		{Port: 3000, Proxy: "http://192.168.1.20:3000"},
 		{Port: 3001, Proxy: ""},
@@ -108,8 +127,8 @@ func TestJSONShape(t *testing.T) {
 	}
 	eps := got["endpoints"].([]any)
 	ep := eps[1].(map[string]any) // port 3000
-	// The v1 keys first shipped, plus process, added without a bump.
-	for _, key := range []string{"port", "url", "proxy", "managed", "process"} {
+	// The v1 keys first shipped, plus process and source, added without a bump.
+	for _, key := range []string{"port", "url", "proxy", "managed", "funnel", "service_url", "process", "source"} {
 		if _, ok := ep[key]; !ok {
 			t.Errorf("missing endpoint key %q", key)
 		}
@@ -120,8 +139,23 @@ func TestJSONShape(t *testing.T) {
 	}
 	// Nothing listening is null, not a zero object, so it reads differently
 	// from a listener whose owner the OS would not name.
-	if p, ok := eps[2].(map[string]any)["process"]; !ok || p != nil {
+	if ep["funnel"] != false || eps[0].(map[string]any)["funnel"] != true {
+		t.Errorf("funnel: 3000 %v, 443 %v; want false and true", ep["funnel"], eps[0].(map[string]any)["funnel"])
+	}
+	if ep["service_url"] != "https://web.example-tailnet.ts.net/" || eps[3].(map[string]any)["service_url"] != "" {
+		t.Errorf("service_url: 3000 %v, 8080 %v", ep["service_url"], eps[3].(map[string]any)["service_url"])
+	}
+	if ep["source"] != "host" {
+		t.Errorf("source = %v, want host", ep["source"])
+	}
+	if p, ok := eps[3].(map[string]any)["process"]; !ok || p != nil {
 		t.Errorf("8080 process = %v (present %v), want null", p, ok)
+	}
+	if src := eps[3].(map[string]any)["source"]; src != "" {
+		t.Errorf("8080 source = %v, want empty with nothing listening", src)
+	}
+	if src := eps[2].(map[string]any)["source"]; src != "docker" {
+		t.Errorf("8000 source = %v, want docker", src)
 	}
 }
 
@@ -152,7 +186,7 @@ func TestJSONDecodesIntoV1Shape(t *testing.T) {
 	if err := dec.Decode(&v1); err != nil {
 		t.Fatal(err)
 	}
-	if v1.Version != 1 || len(v1.Endpoints) != 3 || v1.Endpoints[1].Proxy != "http://127.0.0.1:3000" || !v1.Service.Running {
+	if v1.Version != 1 || len(v1.Endpoints) != 4 || v1.Endpoints[1].Proxy != "http://127.0.0.1:3000" || !v1.Service.Running {
 		t.Errorf("v1 decode = %+v", v1)
 	}
 }
@@ -174,9 +208,10 @@ func TestWriteText(t *testing.T) {
 	for _, want := range []string{
 		"node: laptop.example-tailnet.ts.net\n",
 		"service: running (pid 42)\n",
-		"  https://laptop.example-tailnet.ts.net:443/   ->  localhost:5173  (manual)        vite (pid 913)\n",
-		"  https://laptop.example-tailnet.ts.net:3000/  ->  127.0.0.1:3000  (ts-autoserve)  node (pid 812)\n",
-		"  https://laptop.example-tailnet.ts.net:8080/  ->  127.0.0.1:8080  (manual)        not listening\n",
+		"  https://laptop.example-tailnet.ts.net:443/   ->  localhost:5173  (manual, public)  vite (pid 913)\n",
+		"  https://laptop.example-tailnet.ts.net:3000/  ->  127.0.0.1:3000  (ts-autoserve)    node (pid 812), also https://web.example-tailnet.ts.net/\n",
+		"  https://laptop.example-tailnet.ts.net:8000/  ->  127.0.0.1:8000  (ts-autoserve)    container api\n",
+		"  https://laptop.example-tailnet.ts.net:8080/  ->  127.0.0.1:8080  (manual)          not listening\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
@@ -191,16 +226,19 @@ func TestWriteText(t *testing.T) {
 
 func TestDescribe(t *testing.T) {
 	for _, c := range []struct {
-		p    *Process
-		want string
+		p      *Process
+		source string
+		want   string
 	}{
-		{nil, "not listening"},
-		{&Process{PID: 7, Name: "node"}, "node (pid 7)"},
-		{&Process{PID: 7}, "pid 7"},
-		{&Process{Name: "node"}, "node"},
-		{&Process{}, "listening, owner unknown"},
+		{nil, "", "not listening"},
+		{&Process{PID: 7, Name: "node"}, "host", "node (pid 7)"},
+		{&Process{PID: 7}, "host", "pid 7"},
+		{&Process{Name: "node"}, "host", "node"},
+		{&Process{}, "host", "listening, owner unknown"},
+		{&Process{Name: "web"}, "docker", "container web"},
+		{&Process{}, "docker", "container"},
 	} {
-		if got := describe(c.p); got != c.want {
+		if got := describe(c.p, c.source); got != c.want {
 			t.Errorf("describe(%+v) = %q, want %q", c.p, got, c.want)
 		}
 	}

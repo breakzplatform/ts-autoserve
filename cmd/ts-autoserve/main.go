@@ -8,6 +8,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -15,13 +16,16 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/breakzplatform/ts-autoserve/internal/config"
 	"github.com/breakzplatform/ts-autoserve/internal/daemon"
 	"github.com/breakzplatform/ts-autoserve/internal/discover"
 	"github.com/breakzplatform/ts-autoserve/internal/notify"
+	"github.com/breakzplatform/ts-autoserve/internal/probe"
 	"github.com/breakzplatform/ts-autoserve/internal/service"
 	"github.com/breakzplatform/ts-autoserve/internal/state"
 	"github.com/breakzplatform/ts-autoserve/internal/status"
@@ -98,6 +102,7 @@ func main() {
 		dryRun  = fs.Bool("dry-run", false, "report what would be published, change nothing")
 		verbose = fs.Bool("v", false, "debug logging")
 		asJSON  = fs.Bool("json", false, "status: print JSON instead of text")
+		showVer = fs.Bool("version", false, "print version and exit")
 	)
 	if err := fs.Parse(args); err != nil {
 		os.Exit(2)
@@ -109,6 +114,9 @@ func main() {
 	}
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
 
+	if *showVer {
+		cmd = "version"
+	}
 	var err error
 	switch cmd {
 	case "":
@@ -116,7 +124,7 @@ func main() {
 	case "service":
 		err = serviceCommand(sub, fs, *cfgPath, *mode)
 	case "status":
-		err = statusCommand(*asJSON)
+		err = statusCommand(*cfgPath, *asJSON)
 	case "version":
 		fmt.Println("ts-autoserve", buildVersion())
 	case "help":
@@ -144,7 +152,7 @@ Usage:
   ts-autoserve service uninstall    stop the user service and remove it
   ts-autoserve service status       is the service installed and running?
   ts-autoserve status [-json]       published URLs and the process behind each
-  ts-autoserve version              print version
+  ts-autoserve version              print version (also -version)
 
 Flags:
 `)
@@ -186,8 +194,12 @@ func serviceCommand(sub string, fs *flag.FlagSet, cfgPath, mode string) error {
 
 // statusCommand reports what tailscaled publishes. It never writes the serve
 // config.
-func statusCommand(asJSON bool) error {
+func statusCommand(cfgPath string, asJSON bool) error {
 	ctx := context.Background()
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return err
+	}
 	pub := tsserve.New()
 	node, err := pub.DNSName(ctx)
 	if err != nil {
@@ -197,9 +209,13 @@ func statusCommand(asJSON bool) error {
 	if err != nil {
 		return err
 	}
-	managed, err := state.New(state.DefaultPath()).Load()
-	if err != nil {
+	rec, err := state.New(state.DefaultPath()).Load()
+	if err != nil && !errors.Is(err, state.ErrNoRecord) {
 		return err
+	}
+	managed := make(map[int]bool, len(rec))
+	for port, grant := range rec {
+		managed[port] = grant.Mapping
 	}
 	st, err := service.Status()
 	if err != nil {
@@ -207,13 +223,17 @@ func statusCommand(asJSON bool) error {
 	}
 	// The same discovery the daemon polls with names the process behind each
 	// port. Without it the report still stands, only with no processes in it.
-	listening := map[int]status.Process{}
-	ls, err := discover.Host{}.Listeners(ctx)
-	if err != nil {
-		slog.Warn("cannot list listening ports; processes are not shown", "err", err)
-	}
-	for _, l := range ls {
-		listening[l.Port] = status.Process{PID: l.PID, Name: l.Proc}
+	listening := map[int]status.Listening{}
+	for _, src := range sources(ctx, cfg.Docker) {
+		ls, err := src.Listeners(ctx)
+		if err != nil {
+			slog.Warn("cannot list listening ports; their processes are not shown", "source", src.Name(), "err", err)
+		}
+		for _, l := range ls {
+			if _, dup := listening[l.Port]; !dup { // the daemon's precedence: first source wins
+				listening[l.Port] = status.Listening{Process: status.Process{PID: l.PID, Name: l.Proc}, Source: l.Source}
+			}
+		}
 	}
 	report := status.Build(node, published, managed, listening, status.Service{
 		Installed: st.Installed, Running: st.Running, Detail: st.Detail, File: st.Path,
@@ -284,53 +304,170 @@ func manageService(install bool, cfgPath, mode string) error {
 	return nil
 }
 
+// checkFunnel makes sure the ports in funnel_ports can go public, and says
+// loudly that they will. A Funnel port asked for in the config and refused by
+// the tailnet is an error at startup, not a surprise at the first publish.
+func checkFunnel(ctx context.Context, pub *tsserve.Client, funnel map[int]bool, dryRun bool) error {
+	if len(funnel) == 0 {
+		return nil
+	}
+	ports := make([]int, 0, len(funnel))
+	for port := range funnel {
+		ports = append(ports, port)
+	}
+	sort.Ints(ports)
+	if err := pub.CheckFunnel(ctx, ports); err != nil {
+		return fmt.Errorf("%w (funnel_ports in the config asks for it)", err)
+	}
+	pub.Funnel = funnel
+	for _, port := range ports {
+		slog.Warn("Funnel: this port is published on the PUBLIC INTERNET, with no authentication; anyone with the URL can reach the server behind it",
+			"port", port, "dry_run", dryRun)
+	}
+	return nil
+}
+
+// sources lists where listening services come from: Docker, when it is in
+// use, then the host. Docker goes first so that a port a container publishes
+// is named after the container, not after the proxy process Docker runs for
+// it on the host.
+func sources(ctx context.Context, cfg config.Docker) []discover.Source {
+	if cfg.Enabled != nil && !*cfg.Enabled {
+		return []discover.Source{discover.Host{}}
+	}
+	// With no Docker source, nothing could say whether a container behind
+	// Docker's proxy opted out.
+	host := discover.Host{HideDockerProxy: true}
+	insist := cfg.Enabled != nil && *cfg.Enabled
+	socket := discover.DockerSocket(cfg.Socket)
+	if socket == "" {
+		if insist {
+			slog.Warn("docker.enabled is true but no Docker socket was found; set docker.socket")
+		}
+		return []discover.Source{host}
+	}
+	if _, err := os.Stat(socket); err != nil && !insist {
+		return []discover.Source{host} // DOCKER_HOST names a socket that is not there
+	}
+	docker := discover.NewDocker(socket)
+	// Kept even when Docker does not answer yet: it may start after us, and
+	// the source picks it up on the next poll.
+	if err := docker.Ping(ctx); err != nil {
+		slog.Warn("Docker does not answer; container ports wait until it does (docker.enabled: false turns this off)", "err", err)
+	} else {
+		slog.Debug("watching Docker containers", "socket", socket)
+	}
+	return []discover.Source{docker, discover.Host{}}
+}
+
+// newDaemon makes the checks that decide whether the daemon may start at all,
+// gives pub the Funnel and Services settings they allow, and wires up the rest.
+func newDaemon(ctx context.Context, cfg config.Config, pub *tsserve.Client, store *state.Store, dryRun bool) (*daemon.Daemon, error) {
+	host, err := pub.DNSName(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("%w (is tailscaled running, and does this user have serve permission? see README)", err)
+	}
+
+	if err := checkFunnel(ctx, pub, cfg.Funnel, dryRun); err != nil {
+		return nil, err
+	}
+	if len(cfg.Service) > 0 {
+		if err := pub.CheckServices(ctx); err != nil {
+			return nil, fmt.Errorf("%w (the services block in the config asks for it)", err)
+		}
+		pub.Services = cfg.Service
+		for port, svc := range cfg.Service {
+			slog.Info("port gets a service name once published; the service must exist in the admin console and this node be approved to host it",
+				"port", port, "service", svc)
+		}
+	}
+
+	d := daemon.New(cfg, sources(ctx, cfg.Docker), pub, nil)
+	d.DryRun = dryRun
+	d.Store = store
+	// Probe the address Serve forwards to: answering there is what keeps the
+	// published URL from failing.
+	readyTimeout := time.Duration(*cfg.ReadyTimeout)
+	if readyTimeout > 0 {
+		d.Ready = func(ctx context.Context, port int) bool {
+			return probe.HTTP(ctx, fmt.Sprintf("127.0.0.1:%d", port), readyTimeout) == nil
+		}
+	}
+
+	slog.Info("ts-autoserve starting",
+		"version", buildVersion(), "node", host, "mode", cfg.Mode,
+		"interval", cfg.Interval, "grace", cfg.Grace, "ready_timeout", readyTimeout, "dry_run", dryRun,
+		"state", state.DefaultPath())
+	return d, nil
+}
+
 func run(cfgPath, mode string, once, dryRun bool) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return start(ctx, tsserve.New(), cfgPath, mode, once, dryRun)
+}
+
+func start(ctx context.Context, pub *tsserve.Client, cfgPath, mode string, once, dryRun bool) error {
+	cfg, refused := load(cfgPath, mode)
+	store := state.New(state.DefaultPath()) // after load: the env file may move it
+	if !dryRun {
+		if err := store.Lock(); err != nil {
+			return errors.Join(refused, err)
+		}
+	}
+	var d *daemon.Daemon
+	if refused == nil {
+		d, refused = prepare(ctx, pub, store, cfg, dryRun)
+	}
+	if refused != nil {
+		if dryRun {
+			return refused
+		}
+		return errors.Join(refused, daemon.Abandon(ctx, pub, store))
+	}
+	return execute(ctx, d, once)
+}
+
+// load reads the config, and the env file it names.
+func load(cfgPath, mode string) (config.Config, error) {
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		return err
+		// Even so: it may say where the state file is, which the cleanup needs.
+		return cfg, errors.Join(err, config.ApplyEnvFile(cfg.EnvFile))
 	}
 	// -mode overrides the file for this run only; `service install -mode` is
 	// how a choice is made to stick.
 	if mode != "" {
 		if cfg.Mode, err = config.ParseMode(mode); err != nil {
-			return err
+			return cfg, errors.Join(err, config.ApplyEnvFile(cfg.EnvFile))
 		}
 	}
-
 	// Before anything reads a token: the env file is where it may live.
-	if err := config.ApplyEnvFile(cfg.EnvFile); err != nil {
-		return err
-	}
+	return cfg, config.ApplyEnvFile(cfg.EnvFile)
+}
+
+// prepare builds the daemon the config describes.
+func prepare(ctx context.Context, pub *tsserve.Client, store *state.Store, cfg config.Config, dryRun bool) (*daemon.Daemon, error) {
 	notifiers, err := notify.FromConfig(cfg.Notify)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	messages, err := notify.ParseMessages(cfg.Notify.Messages)
 	if err != nil {
-		return err
+		return nil, err
 	}
-
-	pub := tsserve.New()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	host, err := pub.DNSName(ctx)
+	d, err := newDaemon(ctx, cfg, pub, store, dryRun)
 	if err != nil {
-		return fmt.Errorf("%w (is tailscaled running, and does this user have serve permission? see README)", err)
+		return nil, err
 	}
-
-	d := daemon.New(cfg, []discover.Source{discover.Host{}}, pub, notifiers)
+	d.Notifiers = notifiers
 	d.Messages = messages
-	d.DryRun = dryRun
-	d.Store = state.New(state.DefaultPath())
+	return d, nil
+}
 
-	slog.Info("ts-autoserve starting",
-		"version", buildVersion(), "node", host, "mode", cfg.Mode,
-		"interval", cfg.Interval, "grace", cfg.Grace, "dry_run", dryRun,
-		"state", state.DefaultPath())
-
+func execute(ctx context.Context, d *daemon.Daemon, once bool) error {
 	if once {
-		return d.Poll(ctx)
+		return d.Once(ctx)
 	}
 	return d.Run(ctx)
 }

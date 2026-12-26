@@ -6,27 +6,40 @@ import (
 	"net"
 	"net/netip"
 	"os/exec"
-	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 )
 
-// Host reads listening TCP sockets from the OS: lsof on macOS/BSD, ss on Linux.
+// Host reads listening TCP sockets from the OS: lsof on macOS/BSD, ss on Linux
+// (or /proc, where there is no ss).
 //
-// Only loopback and wildcard binds count. A server bound to one LAN address is
-// deliberately not ours to publish.
-type Host struct{}
+// Only binds Serve can reach count: it forwards to 127.0.0.1, so that address and
+// wildcards. A server bound to one LAN address is deliberately not ours to
+// publish, and one bound only to ::1 would be published broken.
+type Host struct {
+	// HideDockerProxy leaves out Docker's proxy processes, for when Docker is in
+	// use but its socket was not found: nothing can say whether the container
+	// behind one opted out.
+	HideDockerProxy bool
+}
 
 func (Host) Name() string { return "host" }
 
 func (h Host) Listeners(ctx context.Context) ([]Listener, error) {
+	var ls []Listener
+	var err error
 	switch runtime.GOOS {
 	case "linux":
-		return h.fromSS(ctx)
+		ls, err = h.fromLinux(ctx)
 	default:
-		return h.fromLsof(ctx)
+		ls, err = h.fromLsof(ctx)
 	}
+	if h.HideDockerProxy {
+		ls = slices.DeleteFunc(ls, Listener.DockerProxy)
+	}
+	return ls, err
 }
 
 // lsof -nP -iTCP -sTCP:LISTEN, one row per socket:
@@ -41,6 +54,10 @@ func (Host) fromLsof(ctx context.Context) ([]Listener, error) {
 		}
 		return nil, fmt.Errorf("lsof: %w", err)
 	}
+	return parseLsof(out), nil
+}
+
+func parseLsof(out []byte) []Listener {
 	seen := map[int]Listener{}
 	for _, line := range strings.Split(string(out), "\n")[1:] {
 		f := strings.Fields(line)
@@ -51,52 +68,18 @@ func (Host) fromLsof(ctx context.Context) ([]Listener, error) {
 		if !ok {
 			continue
 		}
-		if _, dup := seen[port]; dup {
-			continue
-		}
 		pid, _ := strconv.Atoi(f[1])
-		seen[port] = Listener{Port: port, PID: pid, Proc: f[0], Source: "host"}
+		keep(seen, Listener{Port: port, PID: pid, Proc: f[0], Source: "host", viaIPv6: f[4] == "IPv6"})
 	}
-	return values(seen), nil
+	return values(seen)
 }
 
-// ss -lntpH, one row per socket:
-//
-//	LISTEN 0 511 127.0.0.1:5173 0.0.0.0:* users:(("node",pid=812,fd=23))
-func (Host) fromSS(ctx context.Context) ([]Listener, error) {
-	out, err := exec.CommandContext(ctx, "ss", "-lntpH").Output()
-	if err != nil {
-		return nil, fmt.Errorf("ss: %w", err)
-	}
-	seen := map[int]Listener{}
-	for _, line := range strings.Split(string(out), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 4 {
-			continue
-		}
-		port, ok := localPort(f[3])
-		if !ok {
-			continue
-		}
-		if _, dup := seen[port]; dup {
-			continue
-		}
-		l := Listener{Port: port, Source: "host"}
-		if m := ssProc.FindStringSubmatch(line); m != nil {
-			l.Proc = m[1]
-			l.PID, _ = strconv.Atoi(m[2])
-		}
-		seen[port] = l
-	}
-	return values(seen), nil
-}
-
-var ssProc = regexp.MustCompile(`users:\(\("([^"]+)",pid=(\d+)`)
-
-// localPort accepts the address forms that mean "reachable on this machine":
-// wildcard (*:3000, 0.0.0.0:3000, [::]:3000) and loopback (127.0.0.1, [::1]).
-// The parsing is left to the standard library, so an IPv6 address carrying an
-// interface zone -- [::1%lo0], which macOS lsof writes -- still counts.
+// localPort accepts the address forms that 127.0.0.1:<port> reaches: wildcard
+// (*:3000, 0.0.0.0:3000, [::]:3000) and 127.0.0.1 itself. Other loopback addresses
+// (::1, 127.0.1.1) do not answer there. [::] assumes the usual dual-stack socket;
+// with bindv6only set it would not answer either, and the readiness probe has the
+// last word on that. The parsing is left to the standard library, so an IPv6 address carrying an
+// interface zone, which macOS lsof writes, still parses.
 func localPort(addr string) (int, bool) {
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -117,9 +100,9 @@ func localPort(addr string) (int, bool) {
 	if err != nil {
 		return 0, false
 	}
-	// Unmap first, so ::ffff:127.0.0.1 answers IsLoopback.
+	// Unmap first, so ::ffff:127.0.0.1 counts as 127.0.0.1.
 	ip = ip.Unmap()
-	if !ip.IsLoopback() && !ip.IsUnspecified() {
+	if ip != netip.AddrFrom4([4]byte{127, 0, 0, 1}) && !ip.IsUnspecified() {
 		return 0, false
 	}
 	return port, true

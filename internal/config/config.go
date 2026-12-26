@@ -6,9 +6,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
+	"tailscale.com/tailcfg"
 
 	"github.com/breakzplatform/ts-autoserve/internal/portset"
 )
@@ -30,6 +34,25 @@ const (
 
 func ptr[T any](v T) *T { return &v }
 
+// Duration is a time.Duration that also takes a bare 0 in the file, which
+// yaml.v3 refuses for time.Duration: "ready_timeout: 0" reads as off, the way
+// the README writes it.
+type Duration time.Duration
+
+// UnmarshalYAML accepts "2s", "1m30s" and 0.
+func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
+	if n.Value == "0" {
+		*d = 0
+		return nil
+	}
+	v, err := time.ParseDuration(n.Value)
+	if err != nil {
+		return fmt.Errorf("line %d: %w", n.Line, err)
+	}
+	*d = Duration(v)
+	return nil
+}
+
 // Config is the on-disk configuration.
 type Config struct {
 	Mode         Mode          `yaml:"mode"`
@@ -38,19 +61,48 @@ type Config struct {
 	DevPorts     []string      `yaml:"dev_ports"`     // ports/ranges treated as dev servers
 	ExcludePorts []string      `yaml:"exclude_ports"` // never published, whatever the mode says
 	PortRange    []string      `yaml:"port_range"`    // bounds for mode "all"
-	AgentPattern string        `yaml:"agent_pattern"` // process names that count as coding agents
+	// FunnelPorts are published on the public internet through Funnel, not
+	// only on the tailnet. Listed one by one, never implied by a mode, and
+	// only 443, 8443 and 10000, the ports Funnel serves.
+	FunnelPorts []string `yaml:"funnel_ports"`
+	// Services gives a port its own MagicDNS name through a Tailscale Service
+	// (beta), as well as the node's name and port: "5173": "web" serves it at
+	// https://web.<tailnet>.ts.net/. The service has to exist in the admin
+	// console and this node has to be tagged, and approved to host it.
+	Services     map[string]string `yaml:"services"`
+	AgentPattern string            `yaml:"agent_pattern"` // process names that count as coding agents
 	// AgentEphemeralFrom is the first port treated as ephemeral in agent mode.
 	// An agent's own RPC sockets land in this range; a dev server it starts does
 	// not. 0 turns the check off. Ports in dev_ports are published anyway.
 	// A pointer, so an explicit 0 in the file is told apart from an absent field.
-	AgentEphemeralFrom *int   `yaml:"agent_ephemeral_from"`
-	EnvFile            string `yaml:"env_file"` // KEY=value file read into the environment at startup
-	Notify             Notify `yaml:"notify"`
+	AgentEphemeralFrom *int `yaml:"agent_ephemeral_from"`
+	// ReadyTimeout is how long a new port gets to answer an HTTP request before
+	// it is published. A server that binds before it can serve is retried on
+	// the next poll. 0 publishes on bind, as before 0.3.
+	ReadyTimeout *Duration `yaml:"ready_timeout"`
+	// ReadyMaxWait is how long a port that never answers waits before it is
+	// published anyway: it may speak something other than HTTP. 0 waits forever.
+	ReadyMaxWait *Duration `yaml:"ready_max_wait"`
+	EnvFile      string    `yaml:"env_file"` // KEY=value file read into the environment at startup
+	Docker       Docker    `yaml:"docker"`
+	Notify       Notify    `yaml:"notify"`
 
-	Dev     portset.Set    `yaml:"-"`
-	Exclude portset.Set    `yaml:"-"`
-	Range   portset.Set    `yaml:"-"`
-	Agent   *regexp.Regexp `yaml:"-"`
+	Dev     portset.Set                 `yaml:"-"`
+	Exclude portset.Set                 `yaml:"-"`
+	Range   portset.Set                 `yaml:"-"`
+	Funnel  map[int]bool                `yaml:"-"`
+	Service map[int]tailcfg.ServiceName `yaml:"-"` // port -> "svc:name"
+	Agent   *regexp.Regexp              `yaml:"-"`
+}
+
+// Docker configures the container source.
+type Docker struct {
+	// Enabled left out means: use Docker if its socket is there. true insists,
+	// and warns when Docker cannot be reached; false never looks.
+	Enabled *bool `yaml:"enabled"`
+	// Socket is the Engine API's unix socket. Empty: DOCKER_HOST, then the
+	// usual places (see discover.DockerSocket).
+	Socket string `yaml:"socket"`
 }
 
 // Notify configures where "port is up" messages go.
@@ -138,6 +190,8 @@ func Default() Config {
 		// IANA ephemeral range. Agents talk to their own helpers over sockets the
 		// kernel hands out from here, and those come and go with every call.
 		AgentEphemeralFrom: ptr(49152),
+		ReadyTimeout:       ptr(Duration(2 * time.Second)),
+		ReadyMaxWait:       ptr(Duration(time.Minute)),
 	}
 }
 
@@ -221,13 +275,22 @@ func merge(base, file Config) Config {
 	if file.PortRange != nil {
 		base.PortRange = file.PortRange
 	}
+	base.FunnelPorts = file.FunnelPorts
+	base.Services = file.Services
 	if file.AgentPattern != "" {
 		base.AgentPattern = file.AgentPattern
 	}
 	if file.AgentEphemeralFrom != nil {
 		base.AgentEphemeralFrom = file.AgentEphemeralFrom
 	}
+	if file.ReadyTimeout != nil {
+		base.ReadyTimeout = file.ReadyTimeout
+	}
+	if file.ReadyMaxWait != nil {
+		base.ReadyMaxWait = file.ReadyMaxWait
+	}
 	base.EnvFile = file.EnvFile
+	base.Docker = file.Docker
 	base.Notify = file.Notify
 	return base
 }
@@ -243,6 +306,12 @@ func compile(cfg Config) (Config, error) {
 	if cfg.Range, err = portset.Parse(cfg.PortRange); err != nil {
 		return cfg, fmt.Errorf("port_range: %w", err)
 	}
+	if cfg.Funnel, err = funnelPorts(cfg.FunnelPorts, cfg.Exclude); err != nil {
+		return cfg, err
+	}
+	if cfg.Service, err = services(cfg.Services, cfg.Exclude, cfg.Funnel); err != nil {
+		return cfg, err
+	}
 	if cfg.AgentPattern != "" {
 		if cfg.Agent, err = regexp.Compile("(?i)" + cfg.AgentPattern); err != nil {
 			return cfg, fmt.Errorf("agent_pattern: %w", err)
@@ -253,10 +322,75 @@ func compile(cfg Config) (Config, error) {
 	default:
 		return cfg, fmt.Errorf("mode %q: want dev, agent, both or all", cfg.Mode)
 	}
+	if cfg.ReadyTimeout != nil && *cfg.ReadyTimeout < 0 {
+		return cfg, fmt.Errorf("ready_timeout %v: want 0 (off) or more", time.Duration(*cfg.ReadyTimeout))
+	}
+	if cfg.ReadyMaxWait != nil && *cfg.ReadyMaxWait < 0 {
+		return cfg, fmt.Errorf("ready_max_wait %v: want 0 (forever) or more", time.Duration(*cfg.ReadyMaxWait))
+	}
+	if cfg.Interval < 0 {
+		return cfg, fmt.Errorf("interval %v: want more than 0", cfg.Interval)
+	}
 	if cfg.Grace < 1 {
 		cfg.Grace = 1
 	}
 	return cfg, nil
+}
+
+// FunnelAllowed are the only ports Funnel serves.
+var FunnelAllowed = []int{443, 8443, 10000}
+
+// funnelPorts checks funnel_ports. Each entry is one port: a range would make
+// it too easy to put more on the internet than intended, and Funnel only
+// serves three ports anyway.
+func funnelPorts(entries []string, exclude portset.Set) (map[int]bool, error) {
+	out := map[int]bool{}
+	for _, e := range entries {
+		port, err := strconv.Atoi(strings.TrimSpace(e))
+		if err != nil {
+			return nil, fmt.Errorf("funnel_ports: %q is not a port; list each public port on its own", e)
+		}
+		if !slices.Contains(FunnelAllowed, port) {
+			return nil, fmt.Errorf("funnel_ports: Funnel only serves ports 443, 8443 and 10000, not %d; run the server on one of those, or leave it on the tailnet only", port)
+		}
+		if exclude.Has(port) {
+			return nil, fmt.Errorf("funnel_ports: %d is also in exclude_ports; remove it from one of them", port)
+		}
+		out[port] = true
+	}
+	return out, nil
+}
+
+// services checks the services map: one port, one valid service name, each
+// name used once.
+func services(entries map[string]string, exclude portset.Set, funnel map[int]bool) (map[int]tailcfg.ServiceName, error) {
+	out := map[int]tailcfg.ServiceName{}
+	byName := map[tailcfg.ServiceName]int{}
+	for key, name := range entries {
+		port, err := strconv.Atoi(strings.TrimSpace(key))
+		if err != nil || port < 1 || port > 65535 {
+			return nil, fmt.Errorf("services: %q is not a port", key)
+		}
+		svc := tailcfg.ServiceName(strings.TrimSpace(name))
+		if !strings.HasPrefix(string(svc), "svc:") {
+			svc = "svc:" + svc
+		}
+		if err := svc.Validate(); err != nil {
+			return nil, fmt.Errorf("services: port %d: %w", port, err)
+		}
+		if other, dup := byName[svc]; dup {
+			return nil, fmt.Errorf("services: %s is given to both %d and %d", svc, min(port, other), max(port, other))
+		}
+		if exclude.Has(port) {
+			return nil, fmt.Errorf("services: %d is also in exclude_ports; remove it from one of them", port)
+		}
+		if funnel[port] {
+			return nil, fmt.Errorf("services: %d is also in funnel_ports; a service is tailnet-only here, so pick one", port)
+		}
+		byName[svc] = port
+		out[port] = svc
+	}
+	return out, nil
 }
 
 // ParseMode turns a mode written on the command line into a Mode.

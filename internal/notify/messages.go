@@ -12,7 +12,7 @@ import (
 
 // The built-in text for each kind of event. The config can replace any of them.
 const (
-	defaultUp    = "{{.Label}} up on port {{.Port}}\n{{.URL}}"
+	defaultUp    = "{{.Label}} up on port {{.Port}}\n{{.URL}}{{if .ServiceURL}}\n{{.ServiceURL}}{{end}}{{if .Public}}\nPUBLIC: anyone on the internet can open this, no login{{end}}"
 	defaultDown  = "port {{.Port}} is gone"
 	defaultStart = "ts-autoserve is up; already serving {{join .Ports}}"
 )

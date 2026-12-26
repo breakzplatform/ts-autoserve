@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/breakzplatform/ts-autoserve/internal/config"
@@ -89,5 +90,23 @@ func TestFromConfigRejectsBadBodyTemplate(t *testing.T) {
 	_, err := FromConfig(config.Notify{Webhook: config.Webhook{Enabled: true, URL: "http://x", Body: "{{"}})
 	if err == nil {
 		t.Error("FromConfig accepted a broken body template")
+	}
+}
+
+func TestDefaultUpTextWarnsWhenPublic(t *testing.T) {
+	ev := Event{Kind: "up", Port: 8443, URL: "https://node.example.ts.net:8443/", Proc: "node", Public: true}
+	if !(*Messages)(nil).Render(&ev) || !strings.Contains(ev.Text, "PUBLIC") {
+		t.Fatalf("text = %q, want a public warning", ev.Text)
+	}
+	ev = Event{Kind: "up", Port: 3000, URL: "https://node.example.ts.net:3000/", Proc: "node"}
+	if !(*Messages)(nil).Render(&ev) || strings.Contains(ev.Text, "PUBLIC") {
+		t.Fatalf("text = %q, want no public warning on a tailnet-only port", ev.Text)
+	}
+}
+
+func TestDefaultUpTextListsTheServiceURL(t *testing.T) {
+	ev := Event{Kind: "up", Port: 5173, URL: "https://node.example.ts.net:5173/", ServiceURL: "https://web.example.ts.net/", Proc: "node"}
+	if !(*Messages)(nil).Render(&ev) || !strings.HasSuffix(ev.Text, "\nhttps://web.example.ts.net/") {
+		t.Fatalf("text = %q, want the service URL on its own line", ev.Text)
 	}
 }

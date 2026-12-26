@@ -40,6 +40,31 @@ agent_pattern: "claude|codex|cursor|windsurf|antigravity|\\bagy\\b|aider|opencod
 # Anything in dev_ports is published anyway. 0 turns the check off.
 agent_ephemeral_from: 49152
 
+# A new port is published once it answers an HTTP request on 127.0.0.1, so the
+# URL that reaches your phone works. Any reply counts, an error page included.
+# ready_timeout is how long each try waits (0 publishes on bind, no probe);
+# ready_max_wait is when a port that never answers goes up anyway (0: never). A
+# port in funnel_ports never does: it stays off until it answers.
+ready_timeout: 2s
+ready_max_wait: 1m
+
+# Ports published on the PUBLIC INTERNET through Funnel, unauthenticated: anyone
+# with the URL reaches the server. One port per entry, and only 443, 8443 or
+# 10000, the ports Funnel serves. Read SECURITY.md before adding one.
+# funnel_ports: ["8443"]
+
+# Own MagicDNS names through Tailscale Services (beta). Needs a tagged machine
+# and services created in the admin console; see README.
+# services:
+#   "5173": web     # also at https://web.<tailnet>.ts.net/
+
+# Container ports, read from the Docker Engine API. Left out, Docker is used
+# when its socket exists. A container labelled ts-autoserve.skip=true is never
+# published. See README for which ports count.
+# docker:
+#   enabled: true
+#   socket: /var/run/docker.sock   # default: DOCKER_HOST, then the usual places
+
 # KEY=value file read into the environment at startup (tokens you already keep).
 # env_file: ~/.secrets/env
 
