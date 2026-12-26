@@ -424,3 +424,42 @@ func TestStateIsLookedForWhereTheEnvFilePutsIt(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRefusedStartLooksForTheStateWhereTheEnvFilePutsIt(t *testing.T) {
+	m := newMachine(t)
+	user := m.config(t)
+	m.run("first run", allUp, shared, shares, shares, shares)
+	m.power, m.onWrite = nil, nil
+	env := filepath.Join(m.dir, "env")
+	if err := os.WriteFile(env, []byte("XDG_STATE_HOME="+os.Getenv("XDG_STATE_HOME")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_STATE_HOME", "")
+	os.Unsetenv("XDG_STATE_HOME")
+	t.Setenv("HOME", filepath.Join(m.dir, "home"))
+	conflict := "env_file: " + env + "\nfunnel_ports: [\"8443\"]\nexclude_ports: [\"8443\"]\n"
+	if err := start(context.Background(), m.pub(), writeConfig(t, m.dir, conflict), "", false, false); err == nil {
+		t.Fatal("started")
+	}
+	if got := m.config(t); !reflect.DeepEqual(got, user) {
+		t.Fatalf("left %+v", got)
+	}
+}
+
+func TestRefusedStartLeavesAFunnelTheUserOpened(t *testing.T) {
+	m := newMachine(t)
+	web := []int{5173}
+	m.run("first run", servicesUp, shared, web, web, web)
+	m.power, m.onWrite = nil, nil
+	m.tamper(func(sc *ipn.ServeConfig) { sc.AllowFunnel[hostPort(5173)] = true })
+	if err := start(context.Background(), m.pub(), writeConfig(t, m.dir, "mode: nonsense\n"), "", false, false); err == nil {
+		t.Fatal("started")
+	}
+	sc := m.config(t)
+	if !sc.AllowFunnel[hostPort(5173)] || sc.TCP[5173] == nil {
+		t.Errorf("the mapping the user opened is gone: %+v", sc)
+	}
+	if sc.Services["svc:web"] != nil {
+		t.Error("svc:web left up")
+	}
+}

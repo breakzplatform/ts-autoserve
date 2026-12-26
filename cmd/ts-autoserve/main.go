@@ -432,13 +432,14 @@ func start(ctx context.Context, pub *tsserve.Client, cfgPath, mode string, once,
 func load(cfgPath, mode string) (config.Config, error) {
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
-		return cfg, err
+		// Even so: it may say where the state file is, which the cleanup needs.
+		return cfg, errors.Join(err, config.ApplyEnvFile(cfg.EnvFile))
 	}
 	// -mode overrides the file for this run only; `service install -mode` is
 	// how a choice is made to stick.
 	if mode != "" {
 		if cfg.Mode, err = config.ParseMode(mode); err != nil {
-			return cfg, err
+			return cfg, errors.Join(err, config.ApplyEnvFile(cfg.EnvFile))
 		}
 	}
 	// Before anything reads a token: the env file is where it may live.

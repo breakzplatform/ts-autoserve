@@ -85,6 +85,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no other one still reports it.
 - Only one daemon runs per state file. A second one, `-once` included, exits
   with an error; `-dry-run` still works next to a running service.
+- `-once` exits with an error, naming the ports, when it could not withdraw
+  something the last run left up.
 
 ### Fixed
 

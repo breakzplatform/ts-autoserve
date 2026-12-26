@@ -160,7 +160,21 @@ func (d *Daemon) Once(ctx context.Context) error {
 	if err := d.reclaim(ctx); err != nil {
 		return err
 	}
-	return d.Poll(ctx)
+	if err := d.Poll(ctx); err != nil {
+		return err
+	}
+	// No later poll will try these again.
+	var left []int
+	for port, e := range d.owned {
+		if e.leaving {
+			left = append(left, port)
+		}
+	}
+	if len(left) > 0 && !d.DryRun {
+		slices.Sort(left)
+		return fmt.Errorf("cannot withdraw ports %v; they may still be reachable", left)
+	}
+	return nil
 }
 
 // Run polls until the context is cancelled, then withdraws what it published.
@@ -364,6 +378,16 @@ func abandon(ctx context.Context, pub Publisher, store Store) error {
 	if len(rec) == 0 {
 		return nil
 	}
+	// As in reclaim, a Funnel the record does not name is the user's, and with
+	// it the mapping. When that cannot be told, everything recorded goes.
+	if public, err := pub.Funnelled(ctx); err == nil {
+		for port, g := range rec {
+			if public[port] && !g.Funnel {
+				g.Mapping = false
+				rec[port] = g
+			}
+		}
+	}
 	if err := pub.Release(ctx, rec); err != nil {
 		return err
 	}
@@ -548,8 +572,9 @@ func (d *Daemon) Poll(ctx context.Context) error {
 		return err
 	}
 
-	fresh := d.publishNew(ctx, live)
+	// First, so that a slow publish does not keep a public port up.
 	d.withdrawGone(ctx, live)
+	fresh := d.publishNew(ctx, live)
 	d.flush()
 
 	if !d.started {

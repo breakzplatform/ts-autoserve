@@ -2375,3 +2375,44 @@ func (p *unadvertised) Publish(ctx context.Context, plan state.Record) error {
 	}
 	return nil
 }
+
+func TestPublicPortIsWithdrawnBeforeAnythingIsPublished(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg.Grace = 1
+	cfg.Funnel = map[int]bool{8443: true}
+	src := &fakeSource{ports: []int{8443}}
+	pub := newFakePub()
+	pub.funnel = cfg.Funnel
+	d := New(cfg, []discover.Source{src}, pub, nil)
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !pub.public[8443] {
+		t.Fatal("not published")
+	}
+	src.ports = []int{3000}
+	pub.onPublish = func([]int) {
+		if pub.public[8443] {
+			t.Error("published another port while a public one with no server was still up")
+		}
+	}
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !pub.published[3000] || pub.published[8443] {
+		t.Fatalf("published %v, want only 3000", pub.published)
+	}
+}
+
+func TestOnceSaysWhatItCouldNotWithdraw(t *testing.T) {
+	cfg := testConfig(t)
+	pub := newFakePub()
+	pub.published[8443], pub.public[8443] = true, true
+	pub.withdrawErr = errors.New("changed meanwhile")
+	d := New(cfg, []discover.Source{&fakeSource{}}, pub, nil)
+	d.Store = &fakeStore{rec: state.Record{8443: {Mapping: true, Funnel: true}}}
+	if err := d.Once(context.Background()); err == nil || !strings.Contains(err.Error(), "8443") {
+		t.Fatalf("err = %v, want one naming 8443", err)
+	}
+}
